@@ -55,8 +55,9 @@ fn parse_args() -> LaunchConfig {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
 
-    let profile_folder = if dev_mode { "WebView2-Dev" } else { "WebView2" };
-    let data_dir = local_app_data.join("KetabkhanPro").join(profile_folder);
+    // نسخه نصبی و توسعه‌دهنده هر دو از یک پوشه پروفایل مشترک استفاده می‌کنند
+    // تا هر کتاب، هایلایت یا یادداشتی در یکی اضافه شد در دیگری هم موجود باشد.
+    let data_dir = local_app_data.join("KetabkhanPro").join("WebView2");
     let _ = fs::create_dir_all(&data_dir);
 
     LaunchConfig {
