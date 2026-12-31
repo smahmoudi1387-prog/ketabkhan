@@ -20,6 +20,7 @@
 
   let ctx = {
     getCurrentItem: () => null,
+    getLibrary: () => [],
     safeGet: (k, fb) => {
       try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fb; } catch (e) { return fb; }
     },
@@ -92,22 +93,165 @@
       return {
         key: "pdf:" + item.id,
         title: item.book + (item.author ? " — " + item.author : ""),
-        scopeLabel: "چت اختصاصی این PDF"
+        scopeLabel: "چت اختصاصی PDF «" + item.book + "»"
       };
     }
     if (item.mode === "book") {
       const bookKey = (item.book || item.id || "book").trim();
       return {
         key: "book:" + bookKey,
-        title: item.book + " — " + item.unit,
+        title: item.book + (item.unit ? " — " + item.unit : ""),
         scopeLabel: "چت اختصاصی کتاب «" + bookKey + "»"
       };
     }
     return {
       key: (item.mode || "lesson") + ":" + (item.id || item.unit),
       title: item.book + " — " + item.unit,
-      scopeLabel: "چت اختصاصی این درس"
+      scopeLabel: "چت اختصاصی درس «" + (item.unit || item.book) + "»"
     };
+  }
+
+  function findItemForThreadKey(key) {
+    const cur = ctx.getCurrentItem();
+    if (cur && getThreadMeta(cur).key === key) return cur;
+    const lib = (typeof ctx.getLibrary === "function" ? ctx.getLibrary() : []) || [];
+    if (key.startsWith("pdf:")) {
+      const id = key.slice(4);
+      return lib.find(x => x.mode === "pdf" && x.id === id) || null;
+    }
+    if (key.startsWith("book:")) {
+      const bk = key.slice(5);
+      return lib.find(x => x.mode === "book" && (x.book || x.id || "").trim() === bk) || null;
+    }
+    const colon = key.indexOf(":");
+    if (colon !== -1) {
+      const mode = key.slice(0, colon);
+      const id = key.slice(colon + 1);
+      return lib.find(x => (x.mode || "lesson") === mode && (x.id === id || x.unit === id)) || null;
+    }
+    return null;
+  }
+
+  function resolveThreadMeta(key) {
+    if (!key || key === "global") {
+      return { key: "global", title: "صفحه اصلی و برنامه‌ریزی", scopeLabel: "چت عمومی کتابخانه", item: null };
+    }
+    const rec = chatStore[key];
+    if (key.startsWith("custom:")) {
+      const t = (rec && rec.title) || "گفتگوی اختصاصی";
+      return { key, title: t, scopeLabel: "چت اختصاصی «" + t + "»", item: null };
+    }
+    const item = findItemForThreadKey(key);
+    if (item) {
+      return Object.assign(getThreadMeta(item), { item });
+    }
+    const fallbackTitle = (rec && rec.title) || key.replace(/^(book|pdf|lesson|exam|review):/, "");
+    return { key, title: fallbackTitle, scopeLabel: "چت «" + fallbackTitle + "»", item: null };
+  }
+
+  function buildThreadOptions() {
+    const opts = [];
+    const seen = new Set();
+    const addOpt = (key, label) => {
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      const cnt = getThreadMessages(key).length;
+      opts.push({ key, label: label + (cnt ? ` (${ctx.toFa(cnt)})` : "") });
+    };
+
+    const cur = ctx.getCurrentItem();
+    if (cur) {
+      const cm = getThreadMeta(cur);
+      const icon = cur.mode === "pdf" ? "📄" : cur.mode === "book" ? "📖" : "🎓";
+      addOpt(cm.key, `${icon} ${cur.mode === "book" ? cur.book : cm.title} (فعلی)`);
+    }
+
+    addOpt("global", "💬 چت عمومی کتابخانه");
+
+    const lib = (typeof ctx.getLibrary === "function" ? ctx.getLibrary() : []) || [];
+    const seenBooks = new Set();
+    lib.forEach(item => {
+      if (item.mode === "book") {
+        const bk = (item.book || item.id || "").trim();
+        if (bk && !seenBooks.has(bk)) {
+          seenBooks.add(bk);
+          addOpt("book:" + bk, "📖 کتاب: " + bk);
+        }
+      } else if (item.mode === "pdf") {
+        addOpt("pdf:" + item.id, "📄 PDF: " + item.book);
+      } else {
+        addOpt((item.mode || "lesson") + ":" + (item.id || item.unit), "🎓 درس: " + item.book + " — " + item.unit);
+      }
+    });
+
+    // چت‌های ذخیره‌شده یا دلخواه کاربر که در کتابخانه نیستند
+    Object.keys(chatStore)
+      .sort((a, b) => (chatStore[b].updatedAt || 0) - (chatStore[a].updatedAt || 0))
+      .forEach(k => {
+        if (seen.has(k)) return;
+        const rec = chatStore[k];
+        const title = (rec && rec.title) || k.replace(/^(custom|book|pdf|lesson|exam|review):/, "");
+        addOpt(k, (k.startsWith("custom:") ? "✨ " : "💬 ") + title);
+      });
+
+    return opts;
+  }
+
+  function renderThreadSwitcher() {
+    const sel = document.getElementById("selAiThread");
+    if (!sel) return;
+    const opts = buildThreadOptions();
+    if (!opts.some(o => o.key === activeThreadKey)) {
+      const m = resolveThreadMeta(activeThreadKey);
+      opts.unshift({ key: activeThreadKey, label: "💬 " + m.title });
+    }
+    sel.innerHTML = "";
+    opts.forEach(o => {
+      const op = document.createElement("option");
+      op.value = o.key;
+      op.textContent = o.label;
+      if (o.key === activeThreadKey) op.selected = true;
+      sel.appendChild(op);
+    });
+  }
+
+  function renderQuickChipsForMeta(meta) {
+    const lbl = document.getElementById("aiContextLabel");
+    const chips = document.getElementById("aiQuickChips");
+    if (!lbl || !chips) return;
+    chips.innerHTML = "";
+
+    const msgCount = getThreadMessages(meta.key).length;
+    const item = meta.item;
+    let quick = [];
+    if (!item) {
+      lbl.textContent = "💬 " + meta.scopeLabel + (msgCount ? ` (${ctx.toFa(msgCount)} پیام)` : "");
+      quick = ["چطور لغات سخت را بهتر حفظ کنم؟", "برای مرور امروز راهنماییم کن"];
+    } else if (item.mode === "pdf") {
+      lbl.textContent = "💬 PDF: " + item.book + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
+      quick = ["این مبحث را خیلی ساده برایم توضیح بده", "۵ سؤال تستی از این بخش بساز", "نکات کلیدی این فصل را فهرست کن"];
+    } else if (item.mode === "book") {
+      lbl.textContent = "💬 کتاب: " + item.book + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
+      quick = ["نقد اصلی مورخان مدرن به این فصل چیه؟", "این فصل را در ۵ نکته خلاصه کن", "نقش ایران در این ماجرا چطور بود؟"];
+    } else {
+      lbl.textContent = "💬 درس: " + item.book + " — " + item.unit + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
+      quick = ["این گرامر را با ۳ مثال ساده توضیح بده", "۵ تست جدید از همین فصل بساز", "تله‌های مهم این فصل را بگو"];
+    }
+
+    quick.forEach(q => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn btn-sm";
+      b.textContent = q;
+      b.onclick = () => {
+        const promptIn = document.getElementById("aiPromptIn");
+        if (promptIn) {
+          promptIn.value = q;
+          promptIn.focus();
+        }
+      };
+      chips.appendChild(b);
+    });
   }
 
   function getThreadMessages(key) {
@@ -115,10 +259,11 @@
     return rec && Array.isArray(rec.messages) ? rec.messages : [];
   }
 
-  function pushThreadMessage(key, role, text) {
+  function pushThreadMessage(key, role, text, titleHint) {
     if (!chatStore[key] || !Array.isArray(chatStore[key].messages)) {
-      chatStore[key] = { messages: [], updatedAt: Date.now() };
+      chatStore[key] = { messages: [], updatedAt: Date.now(), title: titleHint || "" };
     }
+    if (titleHint && !chatStore[key].title) chatStore[key].title = titleHint;
     chatStore[key].messages.push({ role, text });
     if (chatStore[key].messages.length > MAX_MSGS_PER_THREAD) {
       chatStore[key].messages = chatStore[key].messages.slice(-MAX_MSGS_PER_THREAD);
@@ -140,9 +285,9 @@
   function renderActiveThread() {
     const box = document.getElementById("aiMsgs");
     if (!box) return;
-    const item = ctx.getCurrentItem();
-    const meta = getThreadMeta(item);
-    activeThreadKey = meta.key;
+    const meta = resolveThreadMeta(activeThreadKey);
+    renderThreadSwitcher();
+    renderQuickChipsForMeta(meta);
 
     const msgs = getThreadMessages(activeThreadKey);
     box.innerHTML = "";
@@ -153,7 +298,7 @@
       welcome.innerHTML =
         `<strong>💬 ${ctx.esc(meta.scopeLabel)}</strong><br>` +
         `هر سؤالی درباره <strong>${ctx.esc(meta.title)}</strong> داری بپرس؛ این گفتگو جدا از سایر کتاب‌ها و درس‌ها ذخیره می‌شود! 😊<br>` +
-        `<span style="font-size:0.78rem; color:var(--muted);">(هر جمله‌ای از متن را هم انتخاب کنی دکمه «🤖 AI» ظاهر می‌شود.)</span>`;
+        `<span style="font-size:0.78rem; color:var(--muted);">(از منوی بالای همین پنل می‌توانی هر زمان بین چت کتاب‌ها و درس‌ها جابه‌جا شوی یا «➕ چت جدید» بسازی.)</span>`;
       box.appendChild(welcome);
       return;
     }
@@ -165,6 +310,24 @@
       box.appendChild(div);
     });
     box.scrollTop = box.scrollHeight;
+  }
+
+  function selectThread(key) {
+    if (!key) return;
+    activeThreadKey = key;
+    renderActiveThread();
+  }
+
+  function createCustomThread() {
+    const name = prompt("نام گفتگوی جدید را بنویس (مثلاً: زبان انگلیسی، کتاب محمد، برنامه‌ریزی):");
+    if (!name || !name.trim()) return;
+    const clean = name.trim();
+    const key = "custom:" + Date.now();
+    chatStore[key] = { title: clean, messages: [], updatedAt: Date.now() };
+    persistChatStore();
+    activeThreadKey = key;
+    renderActiveThread();
+    ctx.showToast(`✅ گفتگوی اختصاصی «${clean}» ساخته شد!`);
   }
 
   function setConnStatus(state, message) {
@@ -287,65 +450,36 @@
 
   /* ===== آپدیت زمینه و سوییچ خودکار چت اختصاصی هر کتاب/درس ===== */
   function updateContext() {
-    const lbl = document.getElementById("aiContextLabel");
-    const chips = document.getElementById("aiQuickChips");
-    if (!lbl || !chips) return;
-    chips.innerHTML = "";
-
     const currentItem = ctx.getCurrentItem();
-    const meta = getThreadMeta(currentItem);
-    const prevKey = activeThreadKey;
-    const msgCount = getThreadMessages(meta.key).length;
-
-    let quick = [];
-    if (!currentItem) {
-      lbl.textContent = "💬 " + meta.scopeLabel + (msgCount ? ` (${ctx.toFa(msgCount)} پیام)` : "");
-      quick = ["چطور لغات سخت را بهتر حفظ کنم؟", "برای مرور امروز راهنماییم کن"];
-    } else if (currentItem.mode === "pdf") {
-      lbl.textContent = "💬 PDF: " + currentItem.book + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
-      quick = ["این مبحث را خیلی ساده برایم توضیح بده", "۵ سؤال تستی از این بخش بساز", "نکات کلیدی این فصل را فهرست کن"];
-    } else if (currentItem.mode === "book") {
-      lbl.textContent = "💬 کتاب: " + currentItem.book + " — " + currentItem.unit + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
-      quick = ["نقد اصلی مورخان مدرن به این فصل چیه؟", "این فصل را در ۵ نکته خلاصه کن", "نقش ایران در این ماجرا چطور بود؟"];
-    } else {
-      lbl.textContent = "💬 درس: " + currentItem.book + " — " + currentItem.unit + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
-      quick = ["این گرامر را با ۳ مثال ساده توضیح بده", "۵ تست جدید از همین فصل بساز", "تله‌های مهم این فصل را بگو"];
+    const targetMeta = getThreadMeta(currentItem);
+    // وقتی کاربر کتاب/درسی را باز می‌کند، خودکار روی چت همان کتاب می‌رود
+    if (currentItem) {
+      activeThreadKey = targetMeta.key;
+    } else if (!activeThreadKey) {
+      activeThreadKey = "global";
     }
-
-    quick.forEach(q => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "btn btn-sm";
-      b.textContent = q;
-      b.onclick = () => {
-        const promptIn = document.getElementById("aiPromptIn");
-        if (promptIn) {
-          promptIn.value = q;
-          promptIn.focus();
-        }
-      };
-      chips.appendChild(b);
-    });
-
-    // اگر کتاب/درس عوض شده یا هنوز رندر نشده، چت اختصاصی همان کتاب را باز کن
-    if (prevKey !== meta.key || !document.getElementById("aiMsgs").children.length) {
-      renderActiveThread();
-    }
+    renderActiveThread();
   }
 
   /* ===== دستیار زنده AI Studio (API مستقیم + کشف صفحه‌بندی‌شده مدل‌ها + پل بدون کلید) ===== */
   function getLiveContextSnippet() {
-    const currentItem = ctx.getCurrentItem();
-    if (!currentItem) return "کاربر در صفحه اصلی کتابخانه هوشمند مطالعه و زبان است. به فارسی روان، دقیق و خلاصه پاسخ بده.";
-    if (currentItem.mode === "pdf") {
-      return `کاربر در حال مطالعه فایل PDF «${currentItem.book}»${currentItem.author ? ` (${currentItem.author})` : ""} در کتابخانه شخصی‌اش است. به فارسی روان، دقیق و آموزشی پاسخ بده.`;
+    const meta = resolveThreadMeta(activeThreadKey);
+    const targetItem = meta.item || ctx.getCurrentItem();
+    if (!targetItem) {
+      if (activeThreadKey.startsWith("custom:")) {
+        return `کاربر در یک گفتگوی اختصاصی با موضوع «${meta.title}» در کتابخانه شخصی‌اش است. به فارسی روان، دقیق و آموزشی پاسخ بده.`;
+      }
+      return "کاربر در صفحه اصلی کتابخانه هوشمند مطالعه و زبان است. به فارسی روان، دقیق و خلاصه پاسخ بده.";
     }
-    if (currentItem.mode === "book") {
-      const secs = (currentItem.sections || []).map(s => s.title).join("، ");
-      return `کاربر در حال مطالعه کتاب «${currentItem.book}» (${currentItem.author || ""})، «${currentItem.unit}» است. زیربخش‌های فصل: ${secs}. مثل یک پژوهشگر تاریخ بی‌طرف و مربی صمیمی با نثر ساده فارسی پاسخ بده.`;
+    if (targetItem.mode === "pdf") {
+      return `کاربر در حال مطالعه فایل PDF «${targetItem.book}»${targetItem.author ? ` (${targetItem.author})` : ""} در کتابخانه شخصی‌اش است. به فارسی روان، دقیق و آموزشی پاسخ بده.`;
     }
-    const gr = (currentItem.grammar || []).map(g => g.title).join("، ");
-    return `کاربر دانشجوی فارسی‌زبان سطح A1-A2 در حال مطالعه کتاب «${currentItem.book}»، «${currentItem.unit}» است. مباحث فصل: ${gr}. با لحن صمیمی سبک خیلی سبز و مثال‌های ساده A1-A2 پاسخ بده و کلمات انگلیسی را داخل بک‌تیک بگذار.`;
+    if (targetItem.mode === "book") {
+      const secs = (targetItem.sections || []).map(s => s.title).join("، ");
+      return `کاربر در حال مطالعه کتاب «${targetItem.book}» (${targetItem.author || ""})، «${targetItem.unit}» است. زیربخش‌های فصل: ${secs}. مثل یک پژوهشگر تاریخ بی‌طرف و مربی صمیمی با نثر ساده فارسی پاسخ بده.`;
+    }
+    const gr = (targetItem.grammar || []).map(g => g.title).join("، ");
+    return `کاربر دانشجوی فارسی‌زبان سطح A1-A2 در حال مطالعه کتاب «${targetItem.book}»، «${targetItem.unit}» است. مباحث فصل: ${gr}. با لحن صمیمی سبک خیلی سبز و مثال‌های ساده A1-A2 پاسخ بده و کلمات انگلیسی را داخل بک‌تیک بگذار.`;
   }
 
   function appendAiBubble(role, text) {
@@ -504,7 +638,8 @@
     ctx.safeSet(MODEL_KEY, model);
     if (baseUrl !== DEFAULT_BASE_URL) ctx.safeSet(BASE_KEY, baseUrl);
 
-    const threadKey = getThreadMeta(ctx.getCurrentItem()).key;
+    const threadKey = activeThreadKey || getThreadMeta(ctx.getCurrentItem()).key;
+    const threadMeta = resolveThreadMeta(threadKey);
     activeThreadKey = threadKey;
 
     inp.value = "";
@@ -516,7 +651,7 @@
 
     appendAiBubble("user", q);
     const loading = appendAiBubble("bot", "⏳ در حال پاسخ از Gemini...");
-    pushThreadMessage(threadKey, "user", q);
+    pushThreadMessage(threadKey, "user", q, threadMeta.title);
 
     const contents = getThreadMessages(threadKey)
       .slice(-12)
@@ -546,9 +681,10 @@
         ? data.candidates[0].content.parts.map(p => p.text || "").join("\n")
         : "پاسخی دریافت نشد.";
       if (loading) loading.innerHTML = ctx.formatRich(reply);
-      pushThreadMessage(threadKey, "model", reply);
+      pushThreadMessage(threadKey, "model", reply, threadMeta.title);
       setConnStatus("ok", "🟢 متصل — مدل: " + model);
-      updateContext();
+      renderThreadSwitcher();
+      renderQuickChipsForMeta(resolveThreadMeta(threadKey));
     } catch (err) {
       popLastUserMessage(threadKey);
       const diag = diagnoseApiError(err && err.message, err && err.httpStatus);
@@ -626,9 +762,13 @@
     const btnSendLive = document.getElementById("btnSendAiLive");
     const btnSendWeb = document.getElementById("btnSendAiWeb");
     const promptIn = document.getElementById("aiPromptIn");
+    const selThread = document.getElementById("selAiThread");
+    const btnNewThread = document.getElementById("btnNewAiThread");
 
-    if (btnOpen && drawer) btnOpen.onclick = () => drawer.classList.add("open");
+    if (btnOpen && drawer) btnOpen.onclick = () => { renderThreadSwitcher(); drawer.classList.add("open"); };
     if (btnClose && drawer) btnClose.onclick = () => drawer.classList.remove("open");
+    if (selThread) selThread.onchange = () => selectThread(selThread.value);
+    if (btnNewThread) btnNewThread.onclick = createCustomThread;
     if (btnToggleKey && keyInput) {
       btnToggleKey.onclick = () => {
         const isPwd = keyInput.type === "password";
@@ -638,12 +778,12 @@
     }
     if (btnClear) {
       btnClear.onclick = () => {
-        const key = getThreadMeta(ctx.getCurrentItem()).key;
+        const key = activeThreadKey || "global";
         delete chatStore[key];
         persistChatStore();
+        if (key.startsWith("custom:")) activeThreadKey = "global";
         renderActiveThread();
-        updateContext();
-        ctx.showToast("🧹 چت همین بخش پاک شد (چت سایر کتاب‌ها محفوظ است).");
+        ctx.showToast("🧹 گفتگوی همین بخش پاک شد (چت سایر کتاب‌ها محفوظ است).");
       };
     }
     if (btnSave) {
@@ -690,8 +830,8 @@
       btnSendWeb.onclick = () => {
         const promptInEl = document.getElementById("aiPromptIn");
         const q = (promptInEl && promptInEl.value.trim()) || "لطفاً درباره این بخش توضیح بده.";
-        const currentItem = ctx.getCurrentItem();
-        const full = `[زمینه مطالعه: ${currentItem ? currentItem.book + " — " + currentItem.unit : "عمومی"}]\nسؤال من: ${q}`;
+        const meta = resolveThreadMeta(activeThreadKey);
+        const full = `[زمینه مطالعه: ${meta.title}]\nسؤال من: ${q}`;
         ctx.copyTextReliable(full);
         window.open("https://aistudio.google.com/", "_blank", "noopener");
       };
@@ -706,6 +846,8 @@
     init,
     updateContext,
     reloadChats,
+    refreshThreads: renderThreadSwitcher,
+    selectThread,
     openWithPrompt,
     askSelection,
     sendLiveAi,

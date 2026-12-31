@@ -2,7 +2,7 @@
   "use strict";
 
   const KP = (global.Ketabkhan = global.Ketabkhan || {});
-  const { UNITS, J_MONTHS, J_DAYS, SCHEDULE, toFa, calcJalali } = KP;
+  const { UNITS, J_MONTHS, J_DAYS, SCHEDULE, toFa, calcJalali, calcJalaliParts, formatJalali, jalaliDiffDays } = KP;
 
   /* ===== کلیدهای سازگار با نسخه‌های قبلی (اطلاعات قبلی حفظ می‌شود!) ===== */
   const LIB_KEY = "zv_library_v1";
@@ -884,9 +884,16 @@
 
   /* ===== برنامه مطالعه شخصی برای کتاب‌های غیردرسی و سایر کتاب‌های درسی ===== */
   function computeCustomPlanForDay(plan, dayNum) {
-    const startDay = Math.max(1, parseInt(plan.startDay || 1, 10) || 1);
-    if (dayNum < startDay) return null;
-    const offset = dayNum - startDay;
+    let offset = -1;
+    if (plan.startDate && typeof plan.startDate.month === "number" && typeof plan.startDate.day === "number") {
+      const targetDate = calcJalaliParts(startCfg.month, startCfg.day, dayNum - 1);
+      offset = jalaliDiffDays(plan.startDate.month, plan.startDate.day, targetDate.month, targetDate.day);
+    } else {
+      const startDay = Math.max(1, parseInt(plan.startDay || 1, 10) || 1);
+      offset = dayNum - startDay;
+    }
+    if (offset < 0) return null;
+
     const perDay = Math.max(1, parseInt(plan.perDay || 1, 10) || 1);
     const total = Math.max(0, parseInt(plan.total || 0, 10) || 0);
 
@@ -895,6 +902,7 @@
         label: `مطالعه روزانه «${plan.title}» (${toFa(perDay)} دقیقه)`,
         startNum: 1,
         endNum: perDay,
+        minutes: perDay,
         tid: `cp_${plan.id}_d${dayNum}`
       };
     }
@@ -935,18 +943,104 @@
     return { item: sorted[0], opts: {} };
   }
 
+  function syncPlanModalUI(autoDefaultAmount) {
+    const selUnit = document.getElementById("selPlanUnit");
+    const inpPerDay = document.getElementById("inpPlanPerDay");
+    const lblPerDay = document.getElementById("lblPlanPerDay");
+    const quickMins = document.getElementById("planQuickMins");
+    const totalWrap = document.getElementById("planTotalWrap");
+    const lblTotal = document.getElementById("lblPlanTotal");
+    const inpTotal = document.getElementById("inpPlanTotal");
+    const inpTitle = document.getElementById("inpPlanTitle");
+    const inpDateDay = document.getElementById("inpPlanDateDay");
+    const selDateMonth = document.getElementById("selPlanDateMonth");
+    const preview = document.getElementById("planPreviewBox");
+    if (!selUnit || !inpPerDay) return;
+
+    const unit = selUnit.value || "chapter";
+    if (autoDefaultAmount) {
+      if (unit === "minute") inpPerDay.value = 30;
+      else if (unit === "page") inpPerDay.value = 15;
+      else inpPerDay.value = 1;
+    }
+
+    if (lblPerDay) {
+      lblPerDay.textContent = unit === "minute"
+        ? "مدت مطالعه در هر روز (دقیقه)"
+        : unit === "page"
+          ? "تعداد صفحه در هر روز"
+          : "تعداد فصل در هر روز";
+    }
+    if (quickMins) quickMins.classList.toggle("hidden", unit !== "minute");
+    if (totalWrap) totalWrap.classList.toggle("hidden", unit === "minute");
+    if (lblTotal) {
+      lblTotal.textContent = unit === "page"
+        ? "تعداد کل صفحات (اختیاری — اگر مشخص نیست خالی بگذار)"
+        : "تعداد کل فصل‌ها (اختیاری — اگر فعلاً مشخص نیست خالی بگذار)";
+    }
+
+    if (preview && inpDateDay && selDateMonth) {
+      const m = parseInt(selDateMonth.value, 10) || 0;
+      const maxD = J_DAYS[m] || 30;
+      let d = parseInt(inpDateDay.value, 10) || 1;
+      if (d > maxD) { d = maxD; inpDateDay.value = d; }
+      if (d < 1) d = 1;
+      const title = (inpTitle && inpTitle.value.trim()) || "کتاب انتخابی";
+      const perDay = Math.max(1, parseInt(inpPerDay.value, 10) || 1);
+      const total = unit === "minute" ? 0 : Math.max(0, parseInt((inpTotal && inpTotal.value) || "0", 10) || 0);
+      const unitTxt = unit === "minute" ? "دقیقه مطالعه" : unit === "page" ? "صفحه" : "فصل";
+      const dateTxt = formatJalali(m, d);
+      const diffFromPlanStart = jalaliDiffDays(startCfg.month, startCfg.day, m, d);
+      const schedHint = (diffFromPlanStart >= 0 && diffFromPlanStart < 21)
+        ? ` (روز ${toFa(diffFromPlanStart + 1)} برنامه)`
+        : "";
+      const totalHint = unit === "minute"
+        ? ""
+        : total > 0
+          ? ` • سقف کل: ${toFa(total)} ${unit === "page" ? "صفحه" : "فصل"}`
+          : " • بدون محدودیت سقف (هر وقت فصل جدید اضافه کردی خودکار ادامه می‌یابد)";
+      preview.innerHTML = `✨ <strong>خلاصه برنامه:</strong> هر روز <strong>${toFa(perDay)} ${unitTxt}</strong> از «${esc(title)}» — شروع از <strong>${dateTxt}</strong>${schedHint}${totalHint}`;
+    }
+  }
+
   function openPlanModal(prefill) {
     prefill = prefill || {};
     const sel = document.getElementById("selPlanBook");
     const inpTitle = document.getElementById("inpPlanTitle");
     const selUnit = document.getElementById("selPlanUnit");
     const inpPerDay = document.getElementById("inpPlanPerDay");
-    const inpStart = document.getElementById("inpPlanStartDay");
+    const inpDateDay = document.getElementById("inpPlanDateDay");
+    const selDateMonth = document.getElementById("selPlanDateMonth");
     const inpTotal = document.getElementById("inpPlanTotal");
     if (!sel) return;
 
+    // پر کردن ماه‌های شمسی در انتخاب‌گر تاریخ شروع
+    if (selDateMonth && !selDateMonth.options.length) {
+      J_MONTHS.forEach((mName, idx) => {
+        const opt = document.createElement("option");
+        opt.value = idx;
+        opt.textContent = mName;
+        selDateMonth.appendChild(opt);
+      });
+    }
+
+    // تاریخ پیش‌فرض: تاریخ همان روز فعال در تب امروز
+    const activeDate = calcJalaliParts(startCfg.month, startCfg.day, (currentTodayDay || 1) - 1);
+    const setDateInputs = dt => {
+      if (selDateMonth) selDateMonth.value = dt.month;
+      if (inpDateDay) { inpDateDay.max = J_DAYS[dt.month] || 30; inpDateDay.value = dt.day; }
+      syncPlanModalUI(false);
+    };
+
+    const btnToday = document.getElementById("btnPlanToday");
+    const btnTom = document.getElementById("btnPlanTomorrow");
+    const btnAfter = document.getElementById("btnPlanAfterTomorrow");
+    if (btnToday) btnToday.onclick = () => setDateInputs(activeDate);
+    if (btnTom) btnTom.onclick = () => setDateInputs(calcJalaliParts(activeDate.month, activeDate.day, 1));
+    if (btnAfter) btnAfter.onclick = () => setDateInputs(calcJalaliParts(activeDate.month, activeDate.day, 2));
+
     // ساخت لیست کتاب‌ها و دروس موجود در کتابخانه
-    const options = [{ key: "__custom__", title: "", label: "✍️ عنوان دلخواه (کتاب یا درس جدید)", unit: "chapter", perDay: 1, total: 0 }];
+    const options = [{ key: "__custom__", title: "", label: "✍️ عنوان دلخواه (کتاب یا درس جدید)", unit: "chapter", perDay: 1 }];
     const seenBooks = new Set();
     library.forEach(item => {
       if (item.mode === "pdf") {
@@ -957,8 +1051,7 @@
           title: item.book,
           label: `📄 PDF: ${item.book}`,
           unit: "page",
-          perDay: 15,
-          total: 0
+          perDay: 15
         });
       } else {
         const bKey = (item.book || "").trim();
@@ -971,8 +1064,7 @@
             title: bKey,
             label: `${item.mode === "book" ? "📖 کتاب" : "🎓 درس"}: ${bKey} (${toFa(chCount)} فصل)`,
             unit: "chapter",
-            perDay: 1,
-            total: 0
+            perDay: 1
           });
         }
       }
@@ -994,6 +1086,7 @@
         selUnit.value = found.unit;
         inpPerDay.value = found.perDay;
       }
+      syncPlanModalUI(false);
     };
 
     if (prefill.itemId) {
@@ -1009,8 +1102,8 @@
       if (sel.value === "__custom__") inpTitle.value = "";
     }
 
-    inpStart.value = currentTodayDay || 1;
-    inpTotal.value = 0;
+    if (inpTotal) inpTotal.value = "";
+    setDateInputs(activeDate);
     document.getElementById("planModal").classList.add("open");
     inpTitle.focus();
   }
@@ -1131,6 +1224,7 @@
       library.push(data);
     }
     safeSet(LIB_KEY, library);
+    if (KP.ai && typeof KP.ai.refreshThreads === "function") KP.ai.refreshThreads();
     showToast(merged ? "✅ بخش جدید با فصل موجود ادغام شد!" : "✅ با موفقیت در کتابخانه ذخیره شد!");
     openItem(data);
   }
@@ -1210,6 +1304,14 @@
     clearInterval(studyTimerId);
     studySecLeft = 25 * 60;
     updateStudyTimerUI();
+  }
+  function startStudyTimerFor(minutes) {
+    const mins = Math.max(1, parseInt(minutes || 25, 10) || 25);
+    studyRunning = false;
+    clearInterval(studyTimerId);
+    studySecLeft = mins * 60;
+    toggleStudyTimer();
+    showToast(`⏱️ تایمر مطالعه روی ${toFa(mins)} دقیقه تنظیم و شروع شد!`);
   }
 
   /* ===== سوئیچ تب‌های اصلی ===== */
@@ -1441,6 +1543,14 @@
 
       const actWrap = document.createElement("div");
       actWrap.className = "btn-row";
+      if (plan.unit === "minute") {
+        const tb = document.createElement("button");
+        tb.type = "button";
+        tb.className = "btn btn-sm";
+        tb.textContent = `⏱️ تایمر ${toFa(slice.minutes)} دقیقه`;
+        tb.onclick = () => startStudyTimerFor(slice.minutes);
+        actWrap.appendChild(tb);
+      }
       const match = findItemForCustomPlan(plan, slice.startNum);
       const b = document.createElement("button");
       b.type = "button";
@@ -1513,12 +1623,21 @@
       }
     });
 
+    const hasQuiz = x => x.mode === "exam" || (Array.isArray(x.quiz) && x.quiz.length > 0);
+    const needsReview = x => {
+      if (x.mode === "review") return true;
+      const pr = getProg(x.id);
+      const hasHardOrUnlearned = (x.vocab || []).some(v => pr.hard[v.w] || !pr.known[v.w]);
+      const hasHl = (pr.highlights || []).length > 0;
+      return hasHardOrUnlearned || hasHl;
+    };
+
     const counts = {
       all: engItems.length,
       interchange: engItems.filter(x => x.mode !== "pdf" && detectEngGroup(x) === "interchange").length,
       interactions: engItems.filter(x => x.mode !== "pdf" && detectEngGroup(x) === "interactions").length,
-      exam: engItems.filter(x => x.mode === "exam").length,
-      review: engItems.filter(x => x.mode === "review").length,
+      exam: engItems.filter(hasQuiz).length,
+      review: engItems.filter(needsReview).length,
       pdf: engItems.filter(x => x.mode === "pdf").length,
       bookmarked: engItems.filter(x => getProg(x.id).bookmarked).length
     };
@@ -1568,10 +1687,12 @@
       const filtered = engItems.filter(x => {
         if (engSubTab === "bookmarked" && !getProg(x.id).bookmarked) return false;
         if (engSubTab === "pdf" && x.mode !== "pdf") return false;
+        if (engSubTab === "exam" && !hasQuiz(x)) return false;
+        if (engSubTab === "review" && !needsReview(x)) return false;
         if (engSubTab.startsWith("sub:")) {
           const targetSub = engSubTab.slice(4);
           if (x.mode !== "lesson" || (x.book || "").trim() !== targetSub) return false;
-        } else if (engSubTab !== "all" && engSubTab !== "bookmarked" && engSubTab !== "pdf" && (x.mode === "pdf" || detectEngGroup(x) !== engSubTab)) {
+        } else if (engSubTab !== "all" && engSubTab !== "bookmarked" && engSubTab !== "pdf" && engSubTab !== "exam" && engSubTab !== "review" && (x.mode === "pdf" || detectEngGroup(x) !== engSubTab)) {
           return false;
         }
         if (!q) return true;
@@ -1584,8 +1705,44 @@
       });
 
       grid.innerHTML = "";
+
+      if (engSubTab === "review" && !q) {
+        const revBanner = document.createElement("div");
+        revBanner.className = "shelf-hint-box";
+        revBanner.innerHTML = `
+          <strong>🔁 بخش «مرورها» چطور کار می‌کند؟</strong><br>
+          این بخش <strong>به‌صورت خودکار</strong> هر درسی را که لغت سخت 🚩، لغت تیک‌نخورده یا هایلایت 🖍️ داشته باشد اینجا می‌آورد تا راحت مرور کنی (به علاوه فایل‌های مرور JSON که خودت اضافه کنی).
+          <div class="btn-row" style="margin-top:8px;">
+            <button type="button" class="btn btn-primary btn-sm" id="btnStartSmartRev">🃏 شروع فلش‌کارت هوشمند لغات سخت</button>
+            <button type="button" class="btn btn-sm" id="btnOpenRevNotebook">🖍️ مرور هایلایت‌ها و نکات</button>
+          </div>`;
+        revBanner.querySelector("#btnStartSmartRev").onclick = () => launchLiveReviewDeck(UNITS);
+        revBanner.querySelector("#btnOpenRevNotebook").onclick = () => openNotebookModal(null);
+        grid.appendChild(revBanner);
+      } else if (engSubTab === "exam" && !q) {
+        const exBanner = document.createElement("div");
+        exBanner.className = "shelf-hint-box";
+        exBanner.innerHTML = `
+          <strong>📝 بخش «آزمون‌ها» چطور پر می‌شود؟</strong><br>
+          از دو راه: <strong>۱)</strong> هر درس JSON که داخلش آزمونک (<code>quiz</code>) داشته باشد <strong>خودکار</strong> اینجا هم لیست می‌شود؛ <strong>۲)</strong> هر فایل آزمون مستقل (<code>"mode": "exam"</code>) که از AI Studio می‌گیری را با دکمه زیر وارد کن.
+          <div class="btn-row" style="margin-top:8px;">
+            <button type="button" class="btn btn-primary btn-sm" id="btnAddExamJson">➕ وارد کردن آزمون JSON</button>
+          </div>`;
+        exBanner.querySelector("#btnAddExamJson").onclick = () => openAddModal("json", "english");
+        grid.appendChild(exBanner);
+      }
+
       if (!filtered.length) {
-        grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:26px; color:var(--muted);">${q ? "موردی با این جستجو پیدا نشد." : "موردی در این قفسه نیست. با دکمه «➕ افزودن کتاب / PDF» بالا اضافه کن!"}</div>`;
+        const empty = document.createElement("div");
+        empty.style.cssText = "grid-column:1/-1; text-align:center; padding:22px; color:var(--muted);";
+        empty.textContent = q
+          ? "موردی با این جستجو پیدا نشد."
+          : engSubTab === "exam"
+            ? "هنوز درسی با آزمونک یا فایل آزمون اضافه نشده است."
+            : engSubTab === "review"
+              ? "فعلاً مورد نیازمند مروری وجود ندارد — با اضافه کردن درس‌ها و هایلایت کردن، خودکار اینجا نمایش داده می‌شوند."
+              : "موردی در این قفسه نیست. با دکمه «➕ افزودن کتاب / PDF» بالا اضافه کن!";
+        grid.appendChild(empty);
         return;
       }
       filtered.forEach(item => {
@@ -1616,7 +1773,7 @@
                   : `<div style="font-size:0.8rem; color:var(--muted);">${toFa((item.quiz || []).length)} سؤال تعاملی</div>`}
             </div>
             <div class="btn-row" style="justify-content:space-between;">
-              <button class="btn btn-primary btn-sm" data-open="${esc(item.id)}|${esc(item.mode)}">باز کردن</button>
+              <button class="btn btn-primary btn-sm" data-open="${esc(item.id)}|${esc(item.mode)}" ${engSubTab === "exam" && item.mode === "lesson" ? 'data-open-quiz="1"' : ""}>${engSubTab === "exam" && item.mode === "lesson" ? "🎯 شروع آزمونک" : "باز کردن"}</button>
               <button class="btn btn-danger btn-sm" data-del="${esc(item.id)}|${esc(item.mode)}">حذف</button>
             </div>
           </div>`;
@@ -1890,6 +2047,9 @@
     } else {
       customPlans.forEach(plan => {
         const unitLbl = plan.unit === "page" ? "صفحه در روز" : plan.unit === "minute" ? "دقیقه در روز" : "فصل در روز";
+        const startLbl = (plan.startDate && typeof plan.startDate.month === "number")
+          ? `شروع از ${formatJalali(plan.startDate.month, plan.startDate.day)}`
+          : `شروع از روز ${toFa(plan.startDay || 1)}`;
         const row = document.createElement("div");
         row.className = "plan-card";
         row.innerHTML = `
@@ -1897,7 +2057,7 @@
             <strong>📖 ${esc(plan.title)}</strong>
             <div style="font-size:0.8rem; color:var(--muted);">
               سهم روزانه: <strong>${toFa(plan.perDay)} ${unitLbl}</strong>
-              • شروع از روز ${toFa(plan.startDay || 1)}
+              • ${startLbl}
               ${plan.total ? ` • سقف کل: ${toFa(plan.total)}` : ""}
             </div>
           </div>
@@ -3233,6 +3393,7 @@
     if (KP.ai && typeof KP.ai.init === "function") {
       KP.ai.init({
         getCurrentItem: () => currentItem,
+        getLibrary: () => library,
         safeGet,
         safeSet,
         esc,
@@ -3289,6 +3450,23 @@
     // مودال افزودن کتاب / درس به برنامه مطالعه روزانه
     const btnClosePlan = document.getElementById("btnClosePlanModal");
     if (btnClosePlan) btnClosePlan.onclick = () => document.getElementById("planModal").classList.remove("open");
+    const selPlanUnit = document.getElementById("selPlanUnit");
+    if (selPlanUnit) selPlanUnit.onchange = () => syncPlanModalUI(true);
+    ["inpPlanTitle", "inpPlanPerDay", "inpPlanDateDay", "selPlanDateMonth", "inpPlanTotal"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.oninput = () => syncPlanModalUI(false);
+        el.onchange = () => syncPlanModalUI(false);
+      }
+    });
+    document.querySelectorAll("#planQuickMins [data-quick-min]").forEach(btn => {
+      btn.onclick = () => {
+        const inp = document.getElementById("inpPlanPerDay");
+        if (inp) inp.value = btn.dataset.quickMin;
+        syncPlanModalUI(false);
+      };
+    });
+
     const btnSavePlan = document.getElementById("btnSaveCustomPlan");
     if (btnSavePlan) {
       btnSavePlan.onclick = () => {
@@ -3298,8 +3476,10 @@
         if (!title) { showToast("عنوان کتاب یا درس را وارد کن!"); return; }
         const unit = document.getElementById("selPlanUnit").value || "chapter";
         const perDay = Math.max(1, parseInt(document.getElementById("inpPlanPerDay").value, 10) || 1);
-        const startDay = Math.max(1, Math.min(21, parseInt(document.getElementById("inpPlanStartDay").value, 10) || 1));
-        const total = Math.max(0, parseInt(document.getElementById("inpPlanTotal").value, 10) || 0);
+        const startMonth = Math.max(0, Math.min(11, parseInt(document.getElementById("selPlanDateMonth").value, 10) || 0));
+        const startDayOfMonth = Math.max(1, Math.min(J_DAYS[startMonth] || 30, parseInt(document.getElementById("inpPlanDateDay").value, 10) || 1));
+        const total = unit === "minute" ? 0 : Math.max(0, parseInt((document.getElementById("inpPlanTotal").value || "").trim() || "0", 10) || 0);
+        const diff = jalaliDiffDays(startCfg.month, startCfg.day, startMonth, startDayOfMonth);
 
         customPlans.push({
           id: "plan_" + Date.now(),
@@ -3308,12 +3488,13 @@
           itemId: meta.itemId || "",
           unit,
           perDay,
-          startDay,
+          startDate: { month: startMonth, day: startDayOfMonth },
+          startDay: Math.max(1, diff + 1),
           total
         });
         safeSet(PLANS_KEY, customPlans);
         document.getElementById("planModal").classList.remove("open");
-        showToast(`✅ «${title}» به برنامه روزانه اضافه شد!`);
+        showToast(`✅ «${title}» از تاریخ ${formatJalali(startMonth, startDayOfMonth)} به برنامه اضافه شد!`);
         if (activeTab === "today" || activeTab === "planner") switchTab(activeTab);
       };
     }
@@ -3472,6 +3653,7 @@
           };
           library.push(item);
           safeSet(LIB_KEY, library);
+          if (KP.ai && typeof KP.ai.refreshThreads === "function") KP.ai.refreshThreads();
           document.getElementById("addModal").classList.remove("open");
           resetPdfModalFields();
           showToast("✅ کتاب PDF با موفقیت در کتابخانه ذخیره شد!");
@@ -3567,7 +3749,8 @@
       if (op) {
         const [id, mode] = op.dataset.open.split("|");
         const found = library.find(x => x.id === id && x.mode === mode);
-        if (found) openItem(found); return;
+        if (found) openItem(found, op.dataset.openQuiz ? { shuffleQuiz: true, scrollTo: "#sec-quiz" } : {});
+        return;
       }
       const dl = e.target.closest("[data-del]");
       if (dl) {
@@ -3576,6 +3759,7 @@
           library = library.filter(x => !(x.id === id && x.mode === mode));
           safeSet(LIB_KEY, library);
           if (mode === "pdf") deletePdfBlob(id);
+          if (KP.ai && typeof KP.ai.refreshThreads === "function") KP.ai.refreshThreads();
           switchTab(activeTab);
         }
       }

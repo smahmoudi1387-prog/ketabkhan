@@ -136,13 +136,55 @@
     return String(n).replace(/\d/g, d => FA_N[d]);
   }
 
-  function calcJalali(m, d, off) {
-    let mm = m, dd = d + off;
-    while (dd > J_DAYS[mm]) {
-      dd -= J_DAYS[mm];
-      mm = (mm + 1) % 12;
+  function jalaliToDoy(m, d) {
+    const mm = ((parseInt(m, 10) || 0) % 12 + 12) % 12;
+    const dd = Math.max(1, Math.min(J_DAYS[mm], parseInt(d, 10) || 1));
+    let doy = dd - 1;
+    for (let i = 0; i < mm; i++) doy += J_DAYS[i];
+    return doy;
+  }
+
+  function doyToJalali(doy) {
+    let rem = ((parseInt(doy, 10) || 0) % 365 + 365) % 365;
+    for (let m = 0; m < 12; m++) {
+      if (rem < J_DAYS[m]) return { month: m, day: rem + 1 };
+      rem -= J_DAYS[m];
     }
+    return { month: 0, day: 1 };
+  }
+
+  function calcJalaliParts(m, d, off) {
+    return doyToJalali(jalaliToDoy(m, d) + (parseInt(off, 10) || 0));
+  }
+
+  function formatJalali(m, d) {
+    const mm = ((parseInt(m, 10) || 0) % 12 + 12) % 12;
+    const dd = Math.max(1, Math.min(J_DAYS[mm], parseInt(d, 10) || 1));
     return toFa(dd) + " " + J_MONTHS[mm];
+  }
+
+  function calcJalali(m, d, off) {
+    const p = calcJalaliParts(m, d, off);
+    return formatJalali(p.month, p.day);
+  }
+
+  function jalaliDiffDays(fromM, fromD, toM, toD) {
+    let diff = jalaliToDoy(toM, toD) - jalaliToDoy(fromM, fromD);
+    if (diff < -180) diff += 365;
+    else if (diff > 180) diff -= 365;
+    return diff;
+  }
+
+  function getTodayJalali(fallback) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US-u-ca-persian", { month: "numeric", day: "numeric" }).formatToParts(new Date());
+      const mp = parts.find(p => p.type === "month");
+      const dp = parts.find(p => p.type === "day");
+      const m = mp ? parseInt(mp.value, 10) - 1 : -1;
+      const d = dp ? parseInt(dp.value, 10) : -1;
+      if (m >= 0 && m < 12 && d >= 1 && d <= J_DAYS[m]) return { month: m, day: d };
+    } catch (e) {}
+    return fallback || { month: 9, day: 11 };
   }
 
   const KP = (global.Ketabkhan = global.Ketabkhan || {});
@@ -152,5 +194,11 @@
   KP.FA_N = FA_N;
   KP.SCHEDULE = SCHEDULE;
   KP.toFa = toFa;
+  KP.jalaliToDoy = jalaliToDoy;
+  KP.doyToJalali = doyToJalali;
+  KP.calcJalaliParts = calcJalaliParts;
+  KP.formatJalali = formatJalali;
   KP.calcJalali = calcJalali;
+  KP.jalaliDiffDays = jalaliDiffDays;
+  KP.getTodayJalali = getTodayJalali;
 })(window);

@@ -91,9 +91,14 @@
         <div id="aiContextLabel" style="font-size:0.75rem; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">زمینه: صفحه اصلی</div>
       </div>
       <div class="btn-row">
-        <button class="btn btn-sm" id="btnClearAiChat" title="پاک کردن گفتگو">🧹</button>
+        <button class="btn btn-sm" id="btnClearAiChat" title="پاک کردن گفتگوی فعلی">🧹</button>
         <button class="btn btn-sm" id="btnCloseAi" title="بستن">✖</button>
       </div>
+    </div>
+
+    <div class="ai-thread-bar" id="aiThreadBar">
+      <select id="selAiThread" class="ai-thread-select" title="انتخاب گفتگوی اختصاصی هر کتاب یا درس"></select>
+      <button type="button" class="btn btn-sm" id="btnNewAiThread" title="ساخت یک گفتگوی جداگانه جدید" style="white-space:nowrap;">➕ چت جدید</button>
     </div>
 
     <details id="aiSettingsDetails" style="padding:8px 12px; border-bottom:1px solid var(--border); background:var(--soft); font-size:0.8rem;">
@@ -231,11 +236,11 @@
         <button type="button" class="btn btn-sm" id="btnClosePlanModal">✖ بستن</button>
       </div>
       <p style="font-size:0.84rem; color:var(--muted); margin-top:0;">
-        هر کتاب غیردرسی (مثل «محمد») یا هر کتاب درسی دیگر را به برنامه ۲۱ روزه‌ات اضافه کن تا هر روز در تب «🏠 امروز» سهم همان روزت را با دکمه باز کردن مستقیم ببینی!
+        هر کتاب غیردرسی (مثل «محمد») یا هر کتاب درسی دیگر را به برنامه روزانه‌ات اضافه کن تا هر روز در تب «🏠 امروز» سهم همان روزت را با دکمه باز کردن مستقیم ببینی!
       </p>
-      <div style="display:flex; flex-direction:column; gap:10px;">
+      <div style="display:flex; flex-direction:column; gap:11px;">
         <div>
-          <label class="form-lbl" for="selPlanBook">انتخاب از کتابخانه (یا انتخاب عنوان دلخواه)</label>
+          <label class="form-lbl" for="selPlanBook">انتخاب از کتابخانه (یا عنوان دلخواه)</label>
           <select id="selPlanBook" class="text-in"></select>
         </div>
         <div>
@@ -252,21 +257,33 @@
             </select>
           </div>
           <div>
-            <label class="form-lbl" for="inpPlanPerDay">مقدار در هر روز</label>
+            <label class="form-lbl" for="inpPlanPerDay" id="lblPlanPerDay">تعداد فصل در هر روز</label>
             <input type="number" id="inpPlanPerDay" class="text-in" min="1" max="500" value="1" />
           </div>
         </div>
-        <div class="pdf-form-grid">
-          <div>
-            <label class="form-lbl" for="inpPlanStartDay">شروع از روز چندم برنامه</label>
-            <input type="number" id="inpPlanStartDay" class="text-in" min="1" max="21" value="1" />
-          </div>
-          <div>
-            <label class="form-lbl" for="inpPlanTotal">تعداد کل فصل/صفحه (۰ = نامحدود)</label>
-            <input type="number" id="inpPlanTotal" class="text-in" min="0" max="5000" value="0" />
+        <div id="planQuickMins" class="btn-row hidden" style="margin-top:-4px;">
+          <span style="font-size:0.78rem; color:var(--muted);">انتخاب سریع:</span>
+          <button type="button" class="btn btn-sm" data-quick-min="15">۱۵ دقیقه</button>
+          <button type="button" class="btn btn-sm" data-quick-min="30">۳۰ دقیقه</button>
+          <button type="button" class="btn btn-sm" data-quick-min="45">۴۵ دقیقه</button>
+          <button type="button" class="btn btn-sm" data-quick-min="60">۶۰ دقیقه</button>
+        </div>
+        <div>
+          <label class="form-lbl">تاریخ شروع مطالعه (شمسی)</label>
+          <div class="date-row">
+            <input type="number" id="inpPlanDateDay" class="text-in" min="1" max="31" value="11" style="width:74px; text-align:center;" />
+            <select id="selPlanDateMonth" class="text-in" style="flex:1; min-width:120px;"></select>
+            <button type="button" class="btn btn-sm" id="btnPlanToday">امروز</button>
+            <button type="button" class="btn btn-sm" id="btnPlanTomorrow">فردا</button>
+            <button type="button" class="btn btn-sm" id="btnPlanAfterTomorrow">پس‌فردا</button>
           </div>
         </div>
-        <div class="btn-row" style="justify-content:flex-end; margin-top:6px;">
+        <div id="planTotalWrap">
+          <label class="form-lbl" for="inpPlanTotal" id="lblPlanTotal">تعداد کل فصل‌ها (اختیاری — اگر فعلاً مشخص نیست خالی بگذار)</label>
+          <input type="number" id="inpPlanTotal" class="text-in" min="1" max="5000" value="" placeholder="خالی = نامحدود (فصل‌های بعدی را هر وقت خواستی اضافه می‌کنی)" />
+        </div>
+        <div id="planPreviewBox" class="plan-preview"></div>
+        <div class="btn-row" style="justify-content:flex-end; margin-top:4px;">
           <button type="button" class="btn btn-primary" id="btnSaveCustomPlan">✅ افزودن به برنامه روزانه</button>
         </div>
       </div>

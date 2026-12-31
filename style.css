@@ -673,6 +673,30 @@ body.ruler-on .reading-ruler { display: block; }
   padding: 11px 13px; border-radius: 12px; background: var(--soft); border: 1px solid var(--border);
   margin-bottom: 8px;
 }
+.date-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.plan-preview {
+  padding: 9px 12px; border-radius: 11px;
+  background: var(--primary-soft); border: 1px solid var(--primary);
+  color: var(--text); font-size: 0.83rem; line-height: 1.7;
+}
+.ai-thread-bar {
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+.ai-thread-select {
+  flex: 1; min-width: 0; padding: 6px 8px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--soft); color: var(--text);
+  font-family: inherit; font-size: 0.81rem; font-weight: 700; cursor: pointer;
+}
+.ai-thread-select:focus { outline: none; border-color: var(--primary); }
+.shelf-hint-box {
+  grid-column: 1 / -1; padding: 16px 18px; border-radius: 14px;
+  background: var(--soft); border: 1px dashed var(--border);
+  color: var(--text); text-align: right; line-height: 1.85; font-size: 0.86rem;
+}
 
 @media (max-width: 640px) {
   .topbar { padding: 8px 12px; gap: 8px; }
