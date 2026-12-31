@@ -21,7 +21,7 @@
       <button class="tab-btn" data-tab="planner">📅 نقشه ۲۱ روزه</button>
     </div>
     <div class="btn-row">
-      <button class="btn btn-primary btn-sm" id="btnOpenAdd">➕ افزودن JSON</button>
+      <button class="btn btn-primary btn-sm" id="btnOpenAdd">➕ افزودن کتاب / PDF</button>
       <button class="btn btn-sm" id="btnNotebook" title="دفترچه همه هایلایت‌ها و یادداشت‌ها">🖍️ دفترچه نکات</button>
       <button class="btn btn-sm" id="btnTheme" title="تغییر تم (روشن / کرم کتابی / شب)">🎨 تم</button>
       <button class="btn btn-sm" id="btnBackupAll" title="پشتیبان کامل برای انتقال به گوشی/لپ‌تاپ">💾 پشتیبان</button>
@@ -126,22 +126,64 @@
     </div>
   </aside>
 
-  <!-- مودال افزودن JSON -->
+  <!-- مودال افزودن PDF یا JSON -->
   <div class="modal-backdrop" id="addModal">
     <div class="modal">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-        <h3 style="margin:0;">➕ افزودن فصل زبان یا کتاب مطالعه (JSON)</h3>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <h3 style="margin:0;">➕ افزودن به کتابخانه (PDF یا JSON)</h3>
         <button class="btn btn-sm" id="btnCloseAdd">✖ بستن</button>
       </div>
-      <p style="font-size:0.84rem; color:var(--muted); margin-top:0;">
-        کد <strong>JSON</strong> تولیدشده توسط AI Studio (چه زبان انگلیسی، چه آزمون/مرور و چه کتاب‌هایی مثل «محمد» رودنسون) را پیست کن؛ برنامه خودش کتاب و قفسه‌اش را تشخیص می‌دهد و بخش ۱ و ۲ را خودکار ادغام می‌کند!
-      </p>
-      <textarea id="jsonPaste" class="field code-in" placeholder='{"id": "...", "mode": "lesson | book | exam | review", ...}'></textarea>
-      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-top:10px;">
-        <label class="btn btn-sm">📄 انتخاب فایل .json<input type="file" id="inpJsonFile" accept=".json" class="hidden" /></label>
-        <div class="btn-row">
-          <button class="btn btn-sm" id="btnClearPaste">پاک کردن</button>
-          <button class="btn btn-primary" id="btnSavePaste">✅ ذخیره و باز کردن</button>
+
+      <div class="add-mode-tabs" id="addModeTabs">
+        <button type="button" class="tab-btn active" data-add-tab="pdf">📄 افزودن فایل PDF</button>
+        <button type="button" class="tab-btn" data-add-tab="json">{} افزودن JSON (هوشمند)</button>
+      </div>
+
+      <!-- بخش افزودن PDF -->
+      <div id="addPanePdf">
+        <p style="font-size:0.84rem; color:var(--muted); margin-top:8px;">
+          هر کتاب یا جزوه <strong>PDF</strong> را مستقیم اضافه کن؛ به‌صورت کاملاً آفلاین داخل کتابخانه ذخیره می‌شود و می‌توانی رویش نشانک صفحه‌ای، یادداشت، هایلایت و دستیار AI داشته باشی!
+        </p>
+        <label class="pdf-dropzone" id="pdfDropzone">
+          <input type="file" id="inpPdfFile" accept=".pdf,application/pdf" class="hidden" />
+          <div style="font-size:2rem; margin-bottom:4px;">📄</div>
+          <div style="font-weight:800;" id="pdfFileLabel">فایل PDF را اینجا رها کن یا کلیک کن</div>
+          <div style="font-size:0.78rem; color:var(--muted); margin-top:3px;" id="pdfFileMeta">پشتیبانی از فایل‌های حجیم و کاملاً آفلاین (IndexedDB)</div>
+        </label>
+        <div class="pdf-form-grid">
+          <div>
+            <label class="form-lbl" for="inpPdfTitle">عنوان کتاب یا جزوه</label>
+            <input type="text" id="inpPdfTitle" class="text-in" placeholder="مثلاً: تاریخ ایران یا جزوه زبان فصل ۳" />
+          </div>
+          <div>
+            <label class="form-lbl" for="inpPdfAuthor">نویسنده / استاد (اختیاری)</label>
+            <input type="text" id="inpPdfAuthor" class="text-in" placeholder="مثلاً: ماکسیم رودنسون" />
+          </div>
+          <div>
+            <label class="form-lbl" for="selPdfShelf">قفسه مقصد</label>
+            <select id="selPdfShelf" class="text-in">
+              <option value="books">📚 کتابخانه مطالعه آزاد (غیردرسی)</option>
+              <option value="english">🇬🇧 قفسه زبان / درسی</option>
+            </select>
+          </div>
+        </div>
+        <div class="btn-row" style="justify-content:flex-end; margin-top:14px;">
+          <button type="button" class="btn btn-primary" id="btnSavePdf">✅ افزودن PDF و شروع مطالعه</button>
+        </div>
+      </div>
+
+      <!-- بخش افزودن JSON -->
+      <div id="addPaneJson" class="hidden">
+        <p style="font-size:0.84rem; color:var(--muted); margin-top:8px;">
+          کد <strong>JSON</strong> تولیدشده توسط AI Studio (چه زبان انگلیسی، چه آزمون/مرور و چه کتاب‌هایی مثل «محمد» رودنسون) را پیست کن؛ برنامه خودش کتاب و قفسه‌اش را تشخیص می‌دهد و بخش ۱ و ۲ را خودکار ادغام می‌کند!
+        </p>
+        <textarea id="jsonPaste" class="field code-in" placeholder='{"id": "...", "mode": "lesson | book | exam | review", ...}'></textarea>
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-top:10px;">
+          <label class="btn btn-sm">📄 انتخاب فایل .json<input type="file" id="inpJsonFile" accept=".json" class="hidden" /></label>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnClearPaste">پاک کردن</button>
+            <button class="btn btn-primary" id="btnSavePaste">✅ ذخیره و باز کردن</button>
+          </div>
         </div>
       </div>
     </div>

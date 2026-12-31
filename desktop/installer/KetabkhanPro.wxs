@@ -1,0 +1,81 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Ketabkhan Pro"
+    Manufacturer="Ketabkhan Pro"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="9A4C6E12-7B8F-4D31-B5E2-8F1C3A904D21"
+    Scope="perUser"
+    Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="نسخه جدیدتری از Ketabkhan Pro هم‌اکنون نصب است." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPCOMMENTS" Value="کتابخانه هوشمند مطالعه، PDF و زبان انگلیسی" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="KetabkhanPro">
+          <Directory Id="WEBFOLDER" Name="web" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuDir" Name="Ketabkhan Pro" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExe" Guid="E1B84F20-3C7D-4A56-9E12-4F8B0C219A01">
+        <RegistryValue Root="HKCU" Key="Software\KetabkhanPro" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+        <File Id="KetabkhanProExe" Source="$(var.StageDir)\KetabkhanPro.exe" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="WebAssets" Directory="WEBFOLDER">
+      <Component Id="WebFiles" Guid="F2C95031-4D8E-4B67-AF23-509C1D32AB02">
+        <RegistryValue Root="HKCU" Key="Software\KetabkhanPro" Name="WebAssets" Type="integer" Value="1" KeyPath="yes" />
+        <File Source="$(var.StageDir)\web\index.html" />
+        <File Source="$(var.StageDir)\web\style.css" />
+        <File Source="$(var.StageDir)\web\schedule.js" />
+        <File Source="$(var.StageDir)\web\ai.js" />
+        <File Source="$(var.StageDir)\web\app.js" />
+        <RemoveFolder Id="RemoveWebFolder" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="AppShortcuts">
+      <Component Id="StartMenuShortcut" Directory="AppProgramMenuDir" Guid="A3D06142-5E9F-4C78-B034-61AD2E43BC03">
+        <Shortcut
+          Id="StartMenuAppShortcut"
+          Name="Ketabkhan Pro"
+          Description="کتابخانه هوشمند مطالعه و زبان"
+          Target="[INSTALLFOLDER]KetabkhanPro.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon.ico" />
+        <RemoveFolder Id="RemoveAppProgramMenuDir" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\KetabkhanPro" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="B4E17253-6FA0-4D89-C145-72BE3F54CD04">
+        <Shortcut
+          Id="DesktopAppShortcut"
+          Name="Ketabkhan Pro"
+          Description="کتابخانه هوشمند مطالعه و زبان"
+          Target="[INSTALLFOLDER]KetabkhanPro.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\KetabkhanPro" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Ketabkhan Pro" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="WebAssets" />
+      <ComponentGroupRef Id="AppShortcuts" />
+    </Feature>
+  </Package>
+</Wix>

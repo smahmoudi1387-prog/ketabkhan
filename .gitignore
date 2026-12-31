@@ -1,0 +1,7 @@
+# Build outputs & local artifacts
+desktop/target/
+dist/
+*.msi
+*.wixpdb
+.DS_Store
+Thumbs.db

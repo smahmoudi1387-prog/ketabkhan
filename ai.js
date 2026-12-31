@@ -184,6 +184,9 @@
     if (!currentItem) {
       lbl.textContent = "زمینه: کتابخانه و برنامه‌ریزی";
       quick = ["چطور لغات سخت را بهتر حفظ کنم؟", "برای مرور امروز راهنماییم کن"];
+    } else if (currentItem.mode === "pdf") {
+      lbl.textContent = "زمینه PDF: " + currentItem.book + (currentItem.author ? " — " + currentItem.author : "");
+      quick = ["این مبحث را خیلی ساده برایم توضیح بده", "۵ سؤال تستی از این بخش بساز", "نکات کلیدی این فصل را فهرست کن"];
     } else if (currentItem.mode === "book") {
       lbl.textContent = "زمینه کتاب: " + currentItem.book + " — " + currentItem.unit;
       quick = ["نقد اصلی مورخان مدرن به این فصل چیه؟", "این فصل را در ۵ نکته خلاصه کن", "نقش ایران در این ماجرا چطور بود؟"];
@@ -212,6 +215,9 @@
   function getLiveContextSnippet() {
     const currentItem = ctx.getCurrentItem();
     if (!currentItem) return "کاربر در صفحه اصلی کتابخانه هوشمند مطالعه و زبان است. به فارسی روان، دقیق و خلاصه پاسخ بده.";
+    if (currentItem.mode === "pdf") {
+      return `کاربر در حال مطالعه فایل PDF «${currentItem.book}»${currentItem.author ? ` (${currentItem.author})` : ""} در کتابخانه شخصی‌اش است. به فارسی روان، دقیق و آموزشی پاسخ بده.`;
+    }
     if (currentItem.mode === "book") {
       const secs = (currentItem.sections || []).map(s => s.title).join("، ");
       return `کاربر در حال مطالعه کتاب «${currentItem.book}» (${currentItem.author || ""})، «${currentItem.unit}» است. زیربخش‌های فصل: ${secs}. مثل یک پژوهشگر تاریخ بی‌طرف و مربی صمیمی با نثر ساده فارسی پاسخ بده.`;

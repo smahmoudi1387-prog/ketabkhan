@@ -45,6 +45,80 @@
   let notebookColorFilter = "all";
   let flashcardKeyHandler = null;
   let scrollSaveTm = null;
+  let activePdfObjectUrl = null;
+  let pendingPdfFile = null;
+
+  /* ===== ذخیره و بازیابی آفلاین فایل‌های PDF در IndexedDB ===== */
+  const PDF_DB_NAME = "ketabkhan_pdf_store_v1";
+  const PDF_STORE = "pdfs";
+
+  function openPdfDb() {
+    return new Promise((resolve, reject) => {
+      if (!("indexedDB" in window)) {
+        reject(new Error("مرورگر از IndexedDB پشتیبانی نمی‌کند."));
+        return;
+      }
+      const req = indexedDB.open(PDF_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(PDF_STORE)) {
+          db.createObjectStore(PDF_STORE, { keyPath: "id" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("خطا در باز کردن پایگاه داده PDF"));
+    });
+  }
+
+  async function savePdfBlob(id, blob) {
+    const db = await openPdfDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(PDF_STORE, "readwrite");
+      tx.objectStore(PDF_STORE).put({ id, blob, updatedAt: Date.now() });
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error || new Error("خطا در ذخیره PDF")); };
+    });
+  }
+
+  async function getPdfBlob(id) {
+    const db = await openPdfDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(PDF_STORE, "readonly");
+      const req = tx.objectStore(PDF_STORE).get(id);
+      req.onsuccess = () => {
+        const rec = req.result;
+        db.close();
+        resolve(rec && rec.blob ? rec.blob : null);
+      };
+      req.onerror = () => { db.close(); reject(req.error || new Error("خطا در خواندن PDF")); };
+    });
+  }
+
+  async function deletePdfBlob(id) {
+    try {
+      const db = await openPdfDb();
+      return await new Promise(resolve => {
+        const tx = db.transaction(PDF_STORE, "readwrite");
+        tx.objectStore(PDF_STORE).delete(id);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); resolve(); };
+      });
+    } catch (e) {}
+  }
+
+  function revokeActivePdfUrl() {
+    if (activePdfObjectUrl) {
+      try { URL.revokeObjectURL(activePdfObjectUrl); } catch (e) {}
+      activePdfObjectUrl = null;
+    }
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return toFa(n) + " B";
+    if (n < 1024 * 1024) return toFa((n / 1024).toFixed(1)) + " KB";
+    return toFa((n / (1024 * 1024)).toFixed(1)) + " MB";
+  }
 
   function safeGet(k, fb) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fb; } catch (e) { return fb; } }
   function safeSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
@@ -773,6 +847,7 @@
   /* ===== سوئیچ تب‌های اصلی ===== */
   function switchTab(tab) {
     stopSpeech(); clearInterval(examTimerId);
+    revokeActivePdfUrl();
     if (flashcardKeyHandler) { document.removeEventListener("keydown", flashcardKeyHandler); flashcardKeyHandler = null; }
     setFocusMode(false);
     hideHlToolbar(); hideHlPopover();
@@ -811,7 +886,7 @@
       const p = getProg(l.id);
       (l.vocab || []).forEach(v => { totalVocab++; if (p.known[v.w]) knownVocab++; });
     });
-    const books = library.filter(x => x.mode === "book");
+    const books = library.filter(x => x.mode === "book" || (x.mode === "pdf" && x.shelf !== "english"));
     const booksRead = books.filter(b => getProg(b.id).readDone).length;
     const totalHighlights = countAllHighlights();
 
@@ -1000,15 +1075,18 @@
     }
   }
 
-  /* ===== تب ۲: قفسه زبان انگلیسی (با جستجو و فیلتر نشانک!) ===== */
+  /* ===== تب ۲: قفسه زبان انگلیسی (با جستجو، PDFهای درسی و فیلتر نشانک!) ===== */
   function renderEnglishShelf(root) {
-    const engItems = library.filter(x => x.mode !== "book").sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
+    const engItems = library
+      .filter(x => x.mode !== "book" && (x.mode !== "pdf" || x.shelf === "english"))
+      .sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
     const counts = {
       all: engItems.length,
-      interchange: engItems.filter(x => detectEngGroup(x) === "interchange").length,
-      interactions: engItems.filter(x => detectEngGroup(x) === "interactions").length,
+      interchange: engItems.filter(x => x.mode !== "pdf" && detectEngGroup(x) === "interchange").length,
+      interactions: engItems.filter(x => x.mode !== "pdf" && detectEngGroup(x) === "interactions").length,
       exam: engItems.filter(x => x.mode === "exam").length,
       review: engItems.filter(x => x.mode === "review").length,
+      pdf: engItems.filter(x => x.mode === "pdf").length,
       bookmarked: engItems.filter(x => getProg(x.id).bookmarked).length
     };
 
@@ -1017,14 +1095,17 @@
     card.innerHTML = `
       <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
         <div>
-          <h2 style="margin:0; font-size:1.15rem;">🇬🇧 کتابخانه زبان انگلیسی</h2>
-          <div style="font-size:0.83rem; color:var(--muted);">فصل‌های Interchange و Interactions خودکار جدا و مرتب می‌شوند.</div>
+          <h2 style="margin:0; font-size:1.15rem;">🇬🇧 کتابخانه زبان انگلیسی و منابع درسی</h2>
+          <div style="font-size:0.83rem; color:var(--muted);">فصل‌های Interchange، Interactions و جزوه‌های PDF درسی یک‌جا و مرتب.</div>
         </div>
-        <button class="btn btn-primary btn-sm" id="btnAutoFlash">🃏 فلش‌کارت همه لغات سخت</button>
+        <div class="btn-row">
+          <button class="btn btn-sm" id="btnAddEngPdf">📄 افزودن جزوه PDF</button>
+          <button class="btn btn-primary btn-sm" id="btnAutoFlash">🃏 فلش‌کارت همه لغات سخت</button>
+        </div>
       </div>
       <div class="search-bar">
         <span>🔍</span>
-        <input type="search" id="inpEngSearch" value="${esc(engSearchQuery)}" placeholder="جستجو در نام فصل، لغت یا گرامر..." />
+        <input type="search" id="inpEngSearch" value="${esc(engSearchQuery)}" placeholder="جستجو در نام فصل، لغت، گرامر یا فایل PDF..." />
       </div>
       <div class="btn-row" style="margin-bottom:14px;">
         <button class="btn btn-sm ${engSubTab === "all" ? "btn-primary" : ""}" data-es="all">همه (${toFa(counts.all)})</button>
@@ -1032,11 +1113,13 @@
         <button class="btn btn-sm ${engSubTab === "interactions" ? "btn-primary" : ""}" data-es="interactions">📙 Interactions 1 (${toFa(counts.interactions)})</button>
         <button class="btn btn-sm ${engSubTab === "exam" ? "btn-primary" : ""}" data-es="exam">📝 آزمون‌ها (${toFa(counts.exam)})</button>
         <button class="btn btn-sm ${engSubTab === "review" ? "btn-primary" : ""}" data-es="review">🔁 مرورها (${toFa(counts.review)})</button>
+        ${counts.pdf ? `<button class="btn btn-sm ${engSubTab === "pdf" ? "btn-primary" : ""}" data-es="pdf">📄 جزوه PDF (${toFa(counts.pdf)})</button>` : ""}
         ${counts.bookmarked ? `<button class="btn btn-sm ${engSubTab === "bookmarked" ? "btn-primary" : ""}" data-es="bookmarked">🔖 نشانک‌ها (${toFa(counts.bookmarked)})</button>` : ""}
       </div>
       <div class="shelf-grid" id="engGrid"></div>`;
     root.appendChild(card);
 
+    card.querySelector("#btnAddEngPdf").onclick = () => openAddModal("pdf", "english");
     card.querySelector("#btnAutoFlash").onclick = () => launchLiveReviewDeck(UNITS);
     card.querySelectorAll("[data-es]").forEach(b => b.onclick = () => { engSubTab = b.dataset.es; switchTab("english"); });
 
@@ -1045,10 +1128,11 @@
       const q = engSearchQuery.trim().toLowerCase();
       const filtered = engItems.filter(x => {
         if (engSubTab === "bookmarked" && !getProg(x.id).bookmarked) return false;
-        if (engSubTab !== "all" && engSubTab !== "bookmarked" && detectEngGroup(x) !== engSubTab) return false;
+        if (engSubTab === "pdf" && x.mode !== "pdf") return false;
+        if (engSubTab !== "all" && engSubTab !== "bookmarked" && engSubTab !== "pdf" && (x.mode === "pdf" || detectEngGroup(x) !== engSubTab)) return false;
         if (!q) return true;
         const hay = [
-          x.book, x.unit, x.id,
+          x.book, x.unit, x.id, x.author || "",
           ...(x.vocab || []).map(v => (v.w || "") + " " + (v.fa || "")),
           ...(x.grammar || []).map(g => g.title || "")
         ].join(" ").toLowerCase();
@@ -1057,12 +1141,13 @@
 
       grid.innerHTML = "";
       if (!filtered.length) {
-        grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:26px; color:var(--muted);">${q ? "موردی با این جستجو پیدا نشد." : "موردی در این قفسه نیست. با دکمه «➕ افزودن JSON» بالا اضافه کن!"}</div>`;
+        grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:26px; color:var(--muted);">${q ? "موردی با این جستجو پیدا نشد." : "موردی در این قفسه نیست. با دکمه «➕ افزودن کتاب / PDF» بالا اضافه کن!"}</div>`;
         return;
       }
       filtered.forEach(item => {
-        const grp = detectEngGroup(item);
-        const spineCls = grp === "interchange" ? "spine-0" : grp === "interactions" ? "spine-1" : grp === "exam" ? "spine-4" : "spine-3";
+        const isPdf = item.mode === "pdf";
+        const grp = isPdf ? "pdf" : detectEngGroup(item);
+        const spineCls = isPdf ? "spine-2" : grp === "interchange" ? "spine-0" : grp === "interactions" ? "spine-1" : grp === "exam" ? "spine-4" : "spine-3";
         const prog = getProg(item.id);
         const vt = (item.vocab || []).length, vd = (item.vocab || []).filter(v => prog.known[v.w]).length;
         const pct = vt ? Math.round((vd / vt) * 100) : 0;
@@ -1073,14 +1158,18 @@
         el.innerHTML = `
           <div class="book-spine ${spineCls}">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-              <span class="badge" style="background:rgba(255,255,255,0.2); color:#fff;">${grp === "exam" ? "📝 آزمون" : grp === "review" ? "🔁 مرور" : esc(item.book)}</span>
+              <span class="badge" style="background:rgba(255,255,255,0.22); color:#fff;">${isPdf ? "📄 جزوه PDF" : grp === "exam" ? "📝 آزمون" : grp === "review" ? "🔁 مرور" : esc(item.book)}</span>
               ${prog.bookmarked ? `<span title="نشانک‌شده">🔖</span>` : ""}
             </div>
-            <div style="font-weight:800; font-size:0.95rem; line-height:1.4;">${esc(item.unit)}</div>
+            <div style="font-weight:800; font-size:0.95rem; line-height:1.4;">${esc(isPdf ? item.book : item.unit)}</div>
           </div>
           <div class="book-meta">
             <div>
-              ${vt ? `<div style="font-size:0.8rem; color:var(--muted);">لغات بلدشده: ${toFa(vd)} از ${toFa(vt)} (${toFa(pct)}%)${hlCount ? ` • 🖍️ ${toFa(hlCount)}` : ""}</div><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : `<div style="font-size:0.8rem; color:var(--muted);">${toFa((item.quiz || []).length)} سؤال تعاملی</div>`}
+              ${isPdf
+                ? `<div style="font-size:0.8rem; color:var(--muted);">${item.fileSize ? formatBytes(item.fileSize) : "فایل PDF"}${prog.lastPage ? ` • صفحه ${toFa(prog.lastPage)}` : ""}${hlCount ? ` • 🖍️ ${toFa(hlCount)}` : ""}</div>`
+                : vt
+                  ? `<div style="font-size:0.8rem; color:var(--muted);">لغات بلدشده: ${toFa(vd)} از ${toFa(vt)} (${toFa(pct)}%)${hlCount ? ` • 🖍️ ${toFa(hlCount)}` : ""}</div><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`
+                  : `<div style="font-size:0.8rem; color:var(--muted);">${toFa((item.quiz || []).length)} سؤال تعاملی</div>`}
             </div>
             <div class="btn-row" style="justify-content:space-between;">
               <button class="btn btn-primary btn-sm" data-open="${esc(item.id)}|${esc(item.mode)}">باز کردن</button>
@@ -1098,9 +1187,10 @@
     drawEngGrid();
   }
 
-  /* ===== تب ۳: قفسه کتابخانه مطالعه (فیدیبو-استایل با جستجو، نشانک و تخمین زمان!) ===== */
+  /* ===== تب ۳: قفسه کتابخانه مطالعه (فیدیبو-استایل برای کتاب‌های PDF و JSON!) ===== */
   function renderBookShelf(root) {
     const bookChapters = library.filter(x => x.mode === "book").sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
+    const pdfBooks = library.filter(x => x.mode === "pdf" && x.shelf !== "english").sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
     const grouped = new Map();
     bookChapters.forEach(ch => {
       const key = ch.book || "کتاب بدون عنوان";
@@ -1163,9 +1253,12 @@
     }
 
     card.innerHTML = `
-      <div style="margin-bottom:12px;">
-        <h2 style="margin:0; font-size:1.15rem;">📚 کتابخانه مطالعه آزاد (تاریخ، علوم، کتاب‌های دیگر)</h2>
-        <div style="font-size:0.84rem; color:var(--muted);">هر کتابی با پرامپت JSON اضافه کنی، جلد و قفسه اختصاصی خودش را می‌سازد و فصل‌هایش مرتب زیر هم جمع می‌شوند.</div>
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
+        <div>
+          <h2 style="margin:0; font-size:1.15rem;">📚 کتابخانه مطالعه آزاد (PDF و کتاب‌های هوشمند)</h2>
+          <div style="font-size:0.84rem; color:var(--muted);">هم می‌توانی مستقیم فایل <strong>PDF</strong> اضافه کنی و هم فصل‌های تحلیلی <strong>JSON</strong>.</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="btnAddBookPdf">📄 افزودن کتاب PDF</button>
       </div>
       <div class="search-bar">
         <span>🔍</span>
@@ -1174,27 +1267,66 @@
       <div class="shelf-grid" id="booksGrid"></div>`;
     root.appendChild(card);
 
+    card.querySelector("#btnAddBookPdf").onclick = () => openAddModal("pdf", "books");
+
     const grid = card.querySelector("#booksGrid");
     function drawBooksGrid() {
       grid.innerHTML = "";
       const q = bookSearchQuery.trim().toLowerCase();
+
+      const matchingPdfs = pdfBooks.filter(pb => {
+        if (!q) return true;
+        return [pb.book, pb.author || "", pb.fileName || ""].join(" ").toLowerCase().includes(q);
+      });
       const entries = Array.from(grouped.entries()).filter(([title, chs]) => {
         if (!q) return true;
         const hay = [title, ...chs.map(c => (c.author || "") + " " + (c.unit || ""))].join(" ").toLowerCase();
         return hay.includes(q);
       });
 
-      if (!entries.length) {
+      if (!entries.length && !matchingPdfs.length) {
         grid.innerHTML = `
           <div style="grid-column:1/-1; text-align:center; padding:30px 10px; color:var(--muted);">
             <div style="font-size:2.2rem;">📚</div>
             <strong>${q ? "کتابی با این جستجو پیدا نشد." : "هنوز کتاب مطالعه‌ای اضافه نکرده‌ای!"}</strong><br>
-            ${q ? "" : "پرامپت JSON کتاب «محمد» (یا هر کتاب دیگر) را به AI Studio بده و JSON هر فصل را با «➕ افزودن JSON» اینجا ذخیره کن!"}
+            ${q ? "" : "با دکمه «📄 افزودن کتاب PDF» یا «➕ افزودن کتاب / PDF» بالا اولین کتابت را اضافه کن!"}
           </div>`;
         return;
       }
 
       let si = 0;
+      // ۱. کتاب‌های PDF
+      matchingPdfs.forEach(pb => {
+        const p = getProg(pb.id);
+        const hlSum = (p.highlights || []).length;
+        const el = document.createElement("div");
+        el.className = "book-cover-card";
+        el.innerHTML = `
+          <div class="book-spine spine-${(si++ % 5)}">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <span class="badge" style="background:rgba(255,255,255,0.22); color:#fff;">📄 کتاب PDF</span>
+              <span>${p.readDone ? "✅" : ""}${p.bookmarked ? "🔖" : ""}</span>
+            </div>
+            <div style="font-weight:800; font-size:1rem; line-height:1.45;">${esc(pb.book)}</div>
+          </div>
+          <div class="book-meta">
+            <div>
+              ${pb.author ? `<div style="font-size:0.8rem; color:var(--muted); margin-bottom:4px;">${esc(pb.author)}</div>` : ""}
+              <div style="font-size:0.81rem; color:var(--muted);">
+                ${pb.fileSize ? formatBytes(pb.fileSize) : "فایل PDF"}
+                ${p.lastPage ? ` • صفحه ${toFa(p.lastPage)}` : ""}
+                ${hlSum ? ` • 🖍️ ${toFa(hlSum)}` : ""}
+              </div>
+            </div>
+            <div class="btn-row" style="justify-content:space-between;">
+              <button class="btn btn-primary btn-sm" data-open="${esc(pb.id)}|pdf">📖 مطالعه PDF</button>
+              <button class="btn btn-danger btn-sm" data-del="${esc(pb.id)}|pdf">حذف</button>
+            </div>
+          </div>`;
+        grid.appendChild(el);
+      });
+
+      // ۲. کتاب‌های فصلی JSON
       entries.forEach(([title, chs]) => {
         const doneCh = chs.filter(c => getProg(c.id).readDone).length;
         const hlSum = chs.reduce((acc, c) => acc + (getProg(c.id).highlights || []).length, 0);
@@ -1325,10 +1457,11 @@
     });
   }
 
-  /* ===== باز کردن یک فصل (کتاب مطالعه / درس زبان / آزمون / مرور) ===== */
+  /* ===== باز کردن یک فصل (کتاب PDF / کتاب مطالعه / درس زبان / آزمون / مرور) ===== */
   function openItem(item, opts) {
     opts = opts || {};
     stopSpeech(); clearInterval(examTimerId);
+    revokeActivePdfUrl();
     if (flashcardKeyHandler) { document.removeEventListener("keydown", flashcardKeyHandler); flashcardKeyHandler = null; }
     hideHlToolbar(); hideHlPopover();
     document.body.classList.add("in-reader");
@@ -1344,7 +1477,9 @@
     const root = document.getElementById("appRoot");
     root.innerHTML = "";
 
-    if (item.mode === "book") {
+    if (item.mode === "pdf") {
+      renderPdfReader(root, item);
+    } else if (item.mode === "book") {
       renderBookReader(root, item);
       applySavedHighlights(root, item);
     } else if (item.mode === "review") {
@@ -1367,6 +1502,274 @@
     } else {
       window.scrollTo(0, 0);
     }
+  }
+
+  /* ===== نمایشگر حرفه‌ای فایل PDF با نشانک صفحه‌ای، ثبت نکته/هایلایت و یادداشت ===== */
+  function renderPdfReader(root, item) {
+    const prog = getProg(item.id);
+    if (!Array.isArray(prog.pageBookmarks)) prog.pageBookmarks = [];
+    let currentPage = Math.max(1, parseInt(prog.lastPage || 1, 10) || 1);
+
+    const backTab = item.shelf === "english" ? "english" : "books";
+    const backLbl = item.shelf === "english" ? "▶ قفسه زبان" : "▶ قفسه کتاب";
+
+    const bar = document.createElement("div");
+    bar.className = "reader-toolbar no-print";
+    bar.innerHTML = `
+      <div class="btn-row">
+        <button type="button" class="btn btn-sm" id="btnBackPdf">${backLbl}</button>
+        <div class="btn-row" style="gap:4px;">
+          <span style="font-size:0.8rem; color:var(--muted);">صفحه:</span>
+          <input type="number" id="pdfPageInput" class="pdf-page-input" min="1" value="${currentPage}" />
+          <button type="button" class="btn btn-sm" id="btnPdfGoPage">برو</button>
+          <button type="button" class="btn btn-sm" id="btnPdfAddPageBm" title="نشانک‌گذاری این صفحه">🔖 نشانک صفحه</button>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-sm ${prog.bookmarked ? "btn-active" : ""}" id="btnBookmarkCh">${prog.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک کتاب"}</button>
+        <button type="button" class="btn btn-sm" id="btnChapterHighlights">🖍️ نکات</button>
+        <button type="button" class="btn btn-sm ${focusMode ? "btn-primary" : ""}" id="btnPdfFocus">🎯 تمرکز</button>
+        <button type="button" class="btn btn-sm" id="btnPdfNewTab" title="باز کردن تمام‌صفحه">↗️</button>
+        <button type="button" class="btn btn-sm" id="btnPdfDownload" title="دانلود فایل PDF">⬇️ PDF</button>
+      </div>`;
+    root.appendChild(bar);
+    updateReaderHlBadge();
+
+    bar.querySelector("#btnBackPdf").onclick = () => switchTab(backTab);
+    bar.querySelector("#btnBookmarkCh").onclick = function () {
+      const p = getProg(item.id);
+      p.bookmarked = !p.bookmarked;
+      saveProg(item.id, p);
+      this.classList.toggle("btn-active", p.bookmarked);
+      this.textContent = p.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک کتاب";
+      showToast(p.bookmarked ? "🔖 کتاب به نشانک‌ها اضافه شد!" : "نشانک برداشته شد.");
+    };
+    bar.querySelector("#btnChapterHighlights").onclick = () => openNotebookModal(item.id);
+    bar.querySelector("#btnPdfFocus").onclick = function () {
+      setFocusMode(!focusMode);
+      this.classList.toggle("btn-primary", focusMode);
+    };
+
+    const head = document.createElement("section");
+    head.className = "today-hero";
+    head.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+        <div>
+          <span class="badge b-amber">📄 کتاب PDF</span>
+          ${item.fileSize ? `<span class="badge b-blue">${formatBytes(item.fileSize)}</span>` : ""}
+          <h1 style="margin:6px 0 2px; font-size:1.25rem;">${esc(item.book)}</h1>
+          ${item.author ? `<div style="font-size:0.84rem; color:var(--muted);">${esc(item.author)}</div>` : ""}
+        </div>
+        <label class="btn btn-sm no-print" style="margin:0;">
+          <input type="checkbox" id="cbPdfDone" ${prog.readDone ? "checked" : ""} /> مطالعه تمام شد ✅
+        </label>
+      </div>`;
+    root.appendChild(head);
+    head.querySelector("#cbPdfDone").onchange = function () {
+      const p = getProg(item.id); p.readDone = this.checked; saveProg(item.id, p);
+      showToast(this.checked ? "✅ به عنوان مطالعه‌شده ثبت شد!" : "وضعیت مطالعه برداشته شد.");
+    };
+
+    // نوار نشانک‌های صفحه‌ای
+    const bmBar = document.createElement("div");
+    bmBar.className = "pdf-bm-bar no-print";
+    bmBar.id = "pdfBmBar";
+    root.appendChild(bmBar);
+
+    // کانتینر اصلی PDF
+    const viewerShell = document.createElement("div");
+    viewerShell.className = "pdf-viewer-shell";
+    viewerShell.innerHTML = `<div style="padding:36px; text-align:center; color:var(--muted);">⏳ در حال بارگذاری فایل PDF...</div>`;
+    root.appendChild(viewerShell);
+
+    function navigatePdfPage(pageNum) {
+      const pNum = Math.max(1, parseInt(pageNum, 10) || 1);
+      currentPage = pNum;
+      const inp = bar.querySelector("#pdfPageInput");
+      if (inp) inp.value = pNum;
+      const p = getProg(item.id);
+      p.lastPage = pNum;
+      saveProg(item.id, p);
+      if (activePdfObjectUrl) {
+        const frame = viewerShell.querySelector("#pdfFrame");
+        if (frame) {
+          // بازسازی iframe برای اعمال فوری #page=N در مرورگرهای Chromium/WebView2
+          const nextFrame = document.createElement("iframe");
+          nextFrame.id = "pdfFrame";
+          nextFrame.className = "pdf-frame";
+          nextFrame.title = item.book;
+          nextFrame.src = activePdfObjectUrl + "#page=" + pNum;
+          frame.replaceWith(nextFrame);
+        }
+      }
+    }
+
+    function renderPageBookmarks() {
+      const p = getProg(item.id);
+      const list = Array.isArray(p.pageBookmarks) ? p.pageBookmarks : [];
+      bmBar.innerHTML = "";
+      if (!list.length) return;
+      const lbl = document.createElement("span");
+      lbl.style.fontSize = "0.78rem"; lbl.style.color = "var(--muted)";
+      lbl.textContent = "نشانک‌های صفحه:";
+      bmBar.appendChild(lbl);
+      list.forEach(bm => {
+        const chip = document.createElement("span");
+        chip.className = "pdf-bm-chip";
+        chip.innerHTML = `<span>🔖 ص ${toFa(bm.page)}${bm.label ? " — " + esc(bm.label) : ""}</span><button type="button" class="bm-x" title="حذف نشانک">✖</button>`;
+        chip.onclick = e => {
+          if (e.target.classList.contains("bm-x")) {
+            const pr = getProg(item.id);
+            pr.pageBookmarks = (pr.pageBookmarks || []).filter(x => x.id !== bm.id);
+            saveProg(item.id, pr);
+            renderPageBookmarks();
+            return;
+          }
+          navigatePdfPage(bm.page);
+          showToast(`📖 رفت به صفحه ${toFa(bm.page)}`);
+        };
+        bmBar.appendChild(chip);
+      });
+    }
+    renderPageBookmarks();
+
+    bar.querySelector("#btnPdfGoPage").onclick = () => navigatePdfPage(bar.querySelector("#pdfPageInput").value);
+    bar.querySelector("#pdfPageInput").addEventListener("keydown", e => {
+      if (e.key === "Enter") navigatePdfPage(e.target.value);
+    });
+    bar.querySelector("#btnPdfAddPageBm").onclick = () => {
+      const pg = Math.max(1, parseInt(bar.querySelector("#pdfPageInput").value, 10) || currentPage);
+      const noteLbl = prompt(`عنوان کوتاه برای نشانک صفحه ${pg} (اختیاری):`, "");
+      if (noteLbl === null) return;
+      const p = getProg(item.id);
+      if (!Array.isArray(p.pageBookmarks)) p.pageBookmarks = [];
+      p.pageBookmarks.push({ id: "pbm_" + Date.now(), page: pg, label: noteLbl.trim() });
+      p.lastPage = pg;
+      saveProg(item.id, p);
+      renderPageBookmarks();
+      showToast(`🔖 صفحه ${toFa(pg)} نشانک شد!`);
+    };
+
+    function mountPdfBlob(blob) {
+      revokeActivePdfUrl();
+      activePdfObjectUrl = URL.createObjectURL(blob);
+      viewerShell.innerHTML = "";
+      const frame = document.createElement("iframe");
+      frame.id = "pdfFrame";
+      frame.className = "pdf-frame";
+      frame.title = item.book;
+      frame.src = activePdfObjectUrl + "#page=" + currentPage;
+      viewerShell.appendChild(frame);
+
+      bar.querySelector("#btnPdfNewTab").onclick = () => {
+        if (activePdfObjectUrl) window.open(activePdfObjectUrl + "#page=" + currentPage, "_blank", "noopener");
+      };
+      bar.querySelector("#btnPdfDownload").onclick = () => {
+        if (!activePdfObjectUrl) return;
+        const a = document.createElement("a");
+        a.href = activePdfObjectUrl;
+        a.download = item.fileName || ((item.book || "book").replace(/[^\w\u0600-\u06FF-]+/g, "_") + ".pdf");
+        a.click();
+      };
+    }
+
+    getPdfBlob(item.id).then(blob => {
+      if (blob) {
+        mountPdfBlob(blob);
+      } else {
+        viewerShell.innerHTML = `
+          <div style="padding:32px 18px; text-align:center;">
+            <div style="font-size:2.2rem; margin-bottom:6px;">📂</div>
+            <strong>فایل PDF روی این دستگاه موجود نیست</strong>
+            <p style="font-size:0.84rem; color:var(--muted); max-width:460px; margin:6px auto 14px;">
+              احتمالاً این کتاب از فایل پشتیبان یک دستگاه دیگر بازیابی شده است. فایل PDF اصلی را دوباره انتخاب کن تا تمام یادداشت‌ها و نشانک‌هایت فوراً وصل شوند!
+            </p>
+            <label class="btn btn-primary">
+              📄 اتصال مجدد فایل PDF
+              <input type="file" id="inpReattachPdf" accept=".pdf,application/pdf" class="hidden" />
+            </label>
+          </div>`;
+        const reInp = viewerShell.querySelector("#inpReattachPdf");
+        if (reInp) {
+          reInp.onchange = async ev => {
+            const f = ev.target.files[0]; if (!f) return;
+            await savePdfBlob(item.id, f);
+            item.fileSize = f.size;
+            item.fileName = f.name;
+            safeSet(LIB_KEY, library);
+            mountPdfBlob(f);
+            showToast("✅ فایل PDF با موفقیت متصل شد!");
+          };
+        }
+      }
+    }).catch(err => {
+      viewerShell.innerHTML = `<div class="box-red" style="margin:14px;">❌ خطا در بارگذاری PDF: ${esc(err && err.message ? err.message : "خطای ناشناخته")}</div>`;
+    });
+
+    // بخش ثبت نکته/نقل‌قول از PDF (متصل به دفترچه نکات 🖍️)
+    const hlCard = document.createElement("section");
+    hlCard.className = "card no-print";
+    hlCard.innerHTML = `
+      <h3 style="margin:0 0 8px; font-size:1rem;">🖍️ ثبت نکته یا نقل‌قول از این PDF (ذخیره در دفترچه نکات)</h3>
+      <div class="pdf-hl-capture">
+        <div class="btn-row" style="justify-content:space-between;">
+          <div class="btn-row" id="pdfHlColors">
+            <button type="button" class="btn btn-sm btn-primary" data-phc="yellow">🟡 مهم</button>
+            <button type="button" class="btn btn-sm" data-phc="green">🟢 تأیید</button>
+            <button type="button" class="btn btn-sm" data-phc="blue">🔵 نکته/گرامر</button>
+            <button type="button" class="btn btn-sm" data-phc="pink">🩷 سخت/تله</button>
+          </div>
+          <div class="btn-row" style="font-size:0.82rem;">
+            <span>شماره صفحه:</span>
+            <input type="number" id="pdfHlPage" class="pdf-page-input" min="1" value="${currentPage}" />
+          </div>
+        </div>
+        <textarea id="pdfHlQuote" class="field" style="min-height:64px;" placeholder="جمله مهم یا نقل‌قولی که از PDF کپی کردی را اینجا پیست کن..."></textarea>
+        <input type="text" id="pdfHlNote" class="text-in" placeholder="یادداشت یا توضیح شخصی (اختیاری)..." />
+        <div class="btn-row" style="justify-content:flex-end;">
+          <button type="button" class="btn btn-sm" id="btnPdfHlAskAi">🤖 ارسال متن به AI</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnPdfHlSave">🖍️ ذخیره در دفترچه نکات</button>
+        </div>
+      </div>`;
+    root.appendChild(hlCard);
+
+    let chosenColor = "yellow";
+    hlCard.querySelectorAll("[data-phc]").forEach(b => {
+      b.onclick = () => {
+        chosenColor = b.dataset.phc;
+        hlCard.querySelectorAll("[data-phc]").forEach(x => x.classList.remove("btn-primary"));
+        b.classList.add("btn-primary");
+      };
+    });
+    hlCard.querySelector("#btnPdfHlAskAi").onclick = () => {
+      const q = hlCard.querySelector("#pdfHlQuote").value.trim();
+      if (!q) { showToast("اول یک متن یا سؤال در کادر بالا بنویس/پیست کن!"); return; }
+      if (KP.ai && KP.ai.askSelection) KP.ai.askSelection(q);
+    };
+    hlCard.querySelector("#btnPdfHlSave").onclick = () => {
+      const quote = hlCard.querySelector("#pdfHlQuote").value.trim();
+      const note = hlCard.querySelector("#pdfHlNote").value.trim();
+      const pg = Math.max(1, parseInt(hlCard.querySelector("#pdfHlPage").value, 10) || currentPage);
+      if (!quote) { showToast("متن نقل‌قول یا نکته را وارد کن!"); return; }
+      const p = getProg(item.id);
+      p.highlights.push({
+        id: "hl_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+        text: `[ص ${toFa(pg)}] ` + quote.slice(0, 420),
+        color: chosenColor,
+        note,
+        page: pg,
+        createdAt: Date.now()
+      });
+      p.lastPage = pg;
+      saveProg(item.id, p);
+      hlCard.querySelector("#pdfHlQuote").value = "";
+      hlCard.querySelector("#pdfHlNote").value = "";
+      updateReaderHlBadge();
+      showToast("🖍️ نکته در دفترچه هایلایت‌ها ذخیره شد!");
+    };
+
+    // یادداشت شخصی فصل/کتاب
+    root.appendChild(buildUnitScratchpad(item));
   }
 
   /* ===== کتاب‌خوان حرفه‌ای (مخصوص کتاب رودنسون و کتاب‌های مطالعه آزاد!) ===== */
@@ -2166,10 +2569,59 @@
     }
   }
 
-  /* ===== مودال افزودن JSON ===== */
-  function openAddModal() {
+  /* ===== مودال افزودن PDF یا JSON ===== */
+  function setAddModalTab(tab) {
+    const isPdf = tab === "pdf";
+    const panePdf = document.getElementById("addPanePdf");
+    const paneJson = document.getElementById("addPaneJson");
+    if (panePdf) panePdf.classList.toggle("hidden", !isPdf);
+    if (paneJson) paneJson.classList.toggle("hidden", isPdf);
+    document.querySelectorAll("#addModeTabs [data-add-tab]").forEach(b => {
+      b.classList.toggle("active", b.dataset.addTab === tab);
+    });
+    if (!isPdf) {
+      const jp = document.getElementById("jsonPaste");
+      if (jp) jp.focus();
+    }
+  }
+
+  function handleSelectedPdfFile(file) {
+    if (!file) return;
+    if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
+      showToast("⚠️ لطفاً یک فایل با فرمت PDF انتخاب کن!");
+      return;
+    }
+    pendingPdfFile = file;
+    const lbl = document.getElementById("pdfFileLabel");
+    const meta = document.getElementById("pdfFileMeta");
+    const titleInp = document.getElementById("inpPdfTitle");
+    if (lbl) lbl.textContent = "✅ " + file.name;
+    if (meta) meta.textContent = "حجم فایل: " + formatBytes(file.size) + " — آماده ذخیره آفلاین";
+    if (titleInp && !titleInp.value.trim()) {
+      titleInp.value = file.name.replace(/\.pdf$/i, "").replace(/[_-]+/g, " ").trim();
+    }
+  }
+
+  function resetPdfModalFields() {
+    pendingPdfFile = null;
+    const inp = document.getElementById("inpPdfFile");
+    const lbl = document.getElementById("pdfFileLabel");
+    const meta = document.getElementById("pdfFileMeta");
+    const titleInp = document.getElementById("inpPdfTitle");
+    const authInp = document.getElementById("inpPdfAuthor");
+    if (inp) inp.value = "";
+    if (lbl) lbl.textContent = "فایل PDF را اینجا رها کن یا کلیک کن";
+    if (meta) meta.textContent = "پشتیبانی از فایل‌های حجیم و کاملاً آفلاین (IndexedDB)";
+    if (titleInp) titleInp.value = "";
+    if (authInp) authInp.value = "";
+  }
+
+  function openAddModal(defaultTab, defaultShelf) {
+    const tab = defaultTab || (activeTab === "books" ? "pdf" : "json");
+    const selShelf = document.getElementById("selPdfShelf");
+    if (selShelf) selShelf.value = defaultShelf || (activeTab === "english" ? "english" : "books");
+    setAddModalTab(tab);
     document.getElementById("addModal").classList.add("open");
-    document.getElementById("jsonPaste").focus();
   }
 
   /* ===== راه‌اندازی اولیه ===== */
@@ -2320,9 +2772,71 @@
     // رویدادهای هدر
     document.getElementById("goHomeBrand").onclick = () => switchTab("today");
     document.querySelectorAll(".tab-btn").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
-    document.getElementById("btnOpenAdd").onclick = openAddModal;
+    document.getElementById("btnOpenAdd").onclick = () => openAddModal("pdf");
     document.getElementById("btnCloseAdd").onclick = () => document.getElementById("addModal").classList.remove("open");
     document.getElementById("btnClearPaste").onclick = () => { document.getElementById("jsonPaste").value = ""; };
+    document.querySelectorAll("#addModeTabs [data-add-tab]").forEach(btn => {
+      btn.onclick = () => setAddModalTab(btn.dataset.addTab);
+    });
+
+    const inpPdfFile = document.getElementById("inpPdfFile");
+    const dropzone = document.getElementById("pdfDropzone");
+    if (inpPdfFile) {
+      inpPdfFile.onchange = ev => handleSelectedPdfFile(ev.target.files[0]);
+    }
+    if (dropzone) {
+      dropzone.addEventListener("dragover", e => { e.preventDefault(); dropzone.classList.add("dragover"); });
+      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+      dropzone.addEventListener("drop", e => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+          handleSelectedPdfFile(e.dataTransfer.files[0]);
+        }
+      });
+    }
+    const btnSavePdf = document.getElementById("btnSavePdf");
+    if (btnSavePdf) {
+      btnSavePdf.onclick = async () => {
+        if (!pendingPdfFile) {
+          showToast("اول یک فایل PDF انتخاب کن!");
+          return;
+        }
+        const title = (document.getElementById("inpPdfTitle").value || "").trim()
+          || pendingPdfFile.name.replace(/\.pdf$/i, "");
+        const author = (document.getElementById("inpPdfAuthor").value || "").trim();
+        const shelf = (document.getElementById("selPdfShelf").value || "books");
+        const id = "pdf_" + Date.now();
+
+        btnSavePdf.disabled = true;
+        btnSavePdf.textContent = "⏳ در حال ذخیره...";
+        try {
+          await savePdfBlob(id, pendingPdfFile);
+          const item = {
+            id,
+            mode: "pdf",
+            shelf,
+            book: title,
+            author,
+            unit: pendingPdfFile.name,
+            fileName: pendingPdfFile.name,
+            fileSize: pendingPdfFile.size,
+            addedAt: Date.now()
+          };
+          library.push(item);
+          safeSet(LIB_KEY, library);
+          document.getElementById("addModal").classList.remove("open");
+          resetPdfModalFields();
+          showToast("✅ کتاب PDF با موفقیت در کتابخانه ذخیره شد!");
+          openItem(item);
+        } catch (err) {
+          alert("خطا در ذخیره فایل PDF:\n" + (err && err.message ? err.message : err));
+        } finally {
+          btnSavePdf.disabled = false;
+          btnSavePdf.textContent = "✅ افزودن PDF و شروع مطالعه";
+        }
+      };
+    }
     document.getElementById("btnTheme").onclick = () => {
       const next = themeList[(themeList.indexOf(currentTheme) + 1) % themeList.length];
       applyTheme(next);
@@ -2402,10 +2916,12 @@
       }
       const dl = e.target.closest("[data-del]");
       if (dl) {
-        if (confirm("مطمئنی این فصل از کتابخانه حذف شود؟")) {
+        if (confirm("مطمئنی این مورد از کتابخانه حذف شود؟")) {
           const [id, mode] = dl.dataset.del.split("|");
           library = library.filter(x => !(x.id === id && x.mode === mode));
-          safeSet(LIB_KEY, library); switchTab(activeTab);
+          safeSet(LIB_KEY, library);
+          if (mode === "pdf") deletePdfBlob(id);
+          switchTab(activeTab);
         }
       }
     });
