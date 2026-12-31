@@ -3710,20 +3710,56 @@
       r.onload = () => {
         try {
           const p = JSON.parse(r.result);
-          if (Array.isArray(p.library)) { library = p.library; safeSet(LIB_KEY, library); }
+          const mergeMode = library.length > 0 && Array.isArray(p.library) && confirm(
+            "آیا فایل پشتیبان با کتاب‌های فعلی «ادغام» شود؟\n\n• OK (تأیید) = ادغام هوشمند (هم کتاب‌های قبلی می‌ماند و هم فایل پشتیبان اضافه می‌شود)\n• Cancel (لغو) = جایگزینی کامل کتابخانه با فایل پشتیبان"
+          );
+
+          if (Array.isArray(p.library)) {
+            if (mergeMode) {
+              p.library.forEach(item => {
+                const idx = library.findIndex(x => x.id === item.id && x.mode === item.mode);
+                if (idx !== -1) library[idx] = mergeItems(library[idx], item);
+                else library.push(item);
+              });
+            } else {
+              library = p.library;
+            }
+            safeSet(LIB_KEY, library);
+          }
           if (p.progress) Object.keys(p.progress).forEach(id => saveProg(id, p.progress[id]));
-          if (p.checked) { checkedMap = p.checked; safeSet(CHK_KEY, checkedMap); }
-          if (Array.isArray(p.omitted)) { omittedSet = new Set(p.omitted); safeSet(OMIT_KEY, Array.from(omittedSet)); }
+          if (p.checked) {
+            checkedMap = mergeMode ? Object.assign({}, checkedMap, p.checked) : p.checked;
+            safeSet(CHK_KEY, checkedMap);
+          }
+          if (Array.isArray(p.omitted)) {
+            omittedSet = mergeMode ? new Set([...omittedSet, ...p.omitted]) : new Set(p.omitted);
+            safeSet(OMIT_KEY, Array.from(omittedSet));
+          }
           if (p.start) { startCfg = p.start; safeSet(START_KEY, startCfg); }
-          if (Array.isArray(p.customPlans)) { customPlans = p.customPlans; safeSet(PLANS_KEY, customPlans); }
-          if (p.customPlanTicks && typeof p.customPlanTicks === "object") { customPlanTicks = p.customPlanTicks; safeSet(PLAN_TICKS_KEY, customPlanTicks); }
+          if (Array.isArray(p.customPlans)) {
+            if (mergeMode) {
+              const ids = new Set(customPlans.map(x => x.id));
+              p.customPlans.forEach(pl => { if (!ids.has(pl.id)) customPlans.push(pl); });
+            } else {
+              customPlans = p.customPlans;
+            }
+            safeSet(PLANS_KEY, customPlans);
+          }
+          if (p.customPlanTicks && typeof p.customPlanTicks === "object") {
+            customPlanTicks = mergeMode ? Object.assign({}, customPlanTicks, p.customPlanTicks) : p.customPlanTicks;
+            safeSet(PLAN_TICKS_KEY, customPlanTicks);
+          }
           if (p.aiChats && typeof p.aiChats === "object") {
-            safeSet("kp_ai_chats_v1", p.aiChats);
+            const mergedChats = mergeMode ? Object.assign({}, safeGet("kp_ai_chats_v1", {}), p.aiChats) : p.aiChats;
+            safeSet("kp_ai_chats_v1", mergedChats);
             if (KP.ai && typeof KP.ai.reloadChats === "function") KP.ai.reloadChats();
           }
+          if (KP.ai && typeof KP.ai.refreshThreads === "function") KP.ai.refreshThreads();
           currentTodayDay = computeFirstPendingDay();
           switchTab(activeTab);
-          showToast("✅ کل اطلاعات، فصل‌ها، هایلایت‌ها و تیک‌ها با موفقیت بازیابی شد!");
+          showToast(mergeMode
+            ? "✅ پشتیبان با کتاب‌های فعلی ادغام شد (هیچ کتابی حذف نشد)!"
+            : "✅ کل اطلاعات، فصل‌ها، هایلایت‌ها و تیک‌ها با موفقیت بازیابی شد!");
         } catch (e) { alert("فایل پشتیبان معتبر نیست: " + e.message); }
       };
       r.readAsText(f, "UTF-8"); ev.target.value = "";
