@@ -24,11 +24,7 @@
       <button class="btn btn-primary btn-sm" id="btnOpenAdd">➕ افزودن کتاب / PDF</button>
       <button class="btn btn-sm" id="btnNotebook" title="دفترچه همه هایلایت‌ها و یادداشت‌ها">🖍️ دفترچه نکات</button>
       <button class="btn btn-sm" id="btnTheme" title="تغییر تم (روشن / کرم کتابی / شب)">🎨 تم</button>
-      <button class="btn btn-sm" id="btnBackupAll" title="پشتیبان کامل برای انتقال به گوشی/لپ‌تاپ">💾 پشتیبان</button>
-      <label class="btn btn-sm" style="margin:0;" title="بازیابی فایل پشتیبان">
-        📂 بازیابی
-        <input type="file" id="inpRestoreAll" accept=".json" class="hidden" />
-      </label>
+      <button class="btn btn-sm" id="btnOpenSync" title="همگام‌سازی ابری کتاب‌ها بین دسکتاپ، سایت و گوشی">☁️ همگام‌سازی</button>
     </div>
   </nav>
 
@@ -290,11 +286,74 @@
     </div>
   </div>
 
+  <!-- مودال همگام‌سازی ابری رایگان (GitHub Private Gist) + پشتیبان دستی -->
+  <div class="modal-backdrop" id="syncModal">
+    <div class="modal" style="max-width:560px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+        <h3 style="margin:0;">☁️ همگام‌سازی خودکار دسکتاپ، سایت و گوشی</h3>
+        <button type="button" class="btn btn-sm" id="btnCloseSyncModal">✖ بستن</button>
+      </div>
+      <p style="font-size:0.84rem; color:var(--muted); margin-top:0;">
+        فقط یک‌بار به اکانت <strong>GitHub</strong> خودت وصل شو تا هر کتاب JSON، درس زبان، هایلایت، یادداشت، برنامه روزانه و چت AI که در دسکتاپ یا سایت اضافه می‌کنی، <strong>خودکار و کاملاً خصوصی</strong> در همه دستگاه‌هایت همگام شود!
+      </p>
+
+      <div id="syncStatusPill" class="ai-status-pill is-idle" style="margin-bottom:10px;">⚪ هنوز متصل نشده</div>
+
+      <div class="btn-row" style="justify-content:space-between; margin-bottom:12px;">
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary hidden" id="btnSyncNow">🔄 همگام‌سازی الان</button>
+          <button type="button" class="btn btn-danger btn-sm hidden" id="btnDisconnectSync">قطع اتصال</button>
+        </div>
+        <label style="display:flex; align-items:center; gap:6px; font-size:0.83rem; cursor:pointer;">
+          <input type="checkbox" id="chkAutoSync" checked />
+          <span>همگام‌سازی خودکار پس از هر تغییر</span>
+        </label>
+      </div>
+
+      <details id="syncSetupDetails" open style="padding:10px 12px; border:1px solid var(--border); border-radius:12px; background:var(--soft); margin-bottom:12px;">
+        <summary style="cursor:pointer; font-weight:700; font-size:0.88rem;">🔑 تنظیم اتصال رایگان (فقط ۱ دقیقه، یک‌بار برای همیشه)</summary>
+        <div style="margin-top:10px; display:flex; flex-direction:column; gap:9px; font-size:0.83rem;">
+          <div>
+            <strong>قدم ۱:</strong> روی دکمه زیر بزن (تیک <code>gist</code> خودش از قبل خورده)، پایین صفحه دکمه سبز <strong>Generate token</strong> را بزن و کد ساخته‌شده (<code>ghp_...</code>) را کپی کن:
+          </div>
+          <div>
+            <a href="https://github.com/settings/tokens/new?description=Ketabkhan+Pro+Sync&scopes=gist" target="_blank" rel="noopener" class="btn btn-sm" style="text-decoration:none;">🔗 ساخت توکن رایگان GitHub (آماده با تیک gist)</a>
+          </div>
+          <div>
+            <strong>قدم ۲:</strong> همان کد را اینجا پیست کن و «اتصال و همگام‌سازی» را بزن (روی سایت و گوشی هم همین کد را بدهی همه دستگاه‌ها یکی می‌شوند):
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <input type="password" id="inpGhToken" class="text-in" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx" style="flex:1; direction:ltr;" />
+            <button type="button" class="btn btn-sm" id="btnToggleGhToken" title="نمایش/مخفی کردن">👁️</button>
+          </div>
+          <div class="btn-row" style="justify-content:flex-end;">
+            <button type="button" class="btn btn-primary btn-sm" id="btnConnectSync">☁️ اتصال و همگام‌سازی</button>
+          </div>
+          <div style="font-size:0.76rem; color:var(--muted);">
+            🔒 اطلاعاتت در یک <strong>Private Gist</strong> فقط داخل اکانت GitHub خودت ذخیره می‌شود و هیچ‌کس دیگر دسترسی ندارد. (فایل‌های حجیم PDF روی همان دستگاه آفلاین می‌مانند و یادداشت/صفحه‌شان همگام می‌شود.)
+          </div>
+        </div>
+      </details>
+
+      <details style="padding:9px 12px; border:1px solid var(--border); border-radius:12px; background:var(--card);">
+        <summary style="cursor:pointer; font-weight:700; font-size:0.84rem; color:var(--muted);">💾 پشتیبان‌گیری یا بازیابی دستی با فایل JSON (اختیاری)</summary>
+        <div class="btn-row" style="margin-top:10px;">
+          <button type="button" class="btn btn-sm" id="btnBackupAll">💾 دانلود فایل پشتیبان</button>
+          <label class="btn btn-sm" style="margin:0;">
+            📂 بازیابی / ادغام از فایل
+            <input type="file" id="inpRestoreAll" accept=".json" class="hidden" />
+          </label>
+        </div>
+      </details>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
   <script id="embedded-item" type="application/json"></script>
 
   <script src="schedule.js"></script>
   <script src="ai.js"></script>
+  <script src="sync.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

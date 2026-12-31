@@ -43,6 +43,7 @@
         <File Source="$(var.StageDir)\web\style.css" />
         <File Source="$(var.StageDir)\web\schedule.js" />
         <File Source="$(var.StageDir)\web\ai.js" />
+        <File Source="$(var.StageDir)\web\sync.js" />
         <File Source="$(var.StageDir)\web\app.js" />
         <RemoveFolder Id="RemoveWebFolder" On="uninstall" />
       </Component>

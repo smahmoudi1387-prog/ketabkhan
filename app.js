@@ -128,8 +128,19 @@
     return toFa((n / (1024 * 1024)).toFixed(1)) + " MB";
   }
 
+  let isApplyingRemoteSync = false;
+  function isSyncableKey(k) {
+    return k === LIB_KEY || k === CHK_KEY || k === OMIT_KEY || k === START_KEY ||
+      k === PLANS_KEY || k === PLAN_TICKS_KEY || k === "kp_ai_chats_v1" ||
+      String(k || "").startsWith("zv_prog_");
+  }
   function safeGet(k, fb) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fb; } catch (e) { return fb; } }
-  function safeSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  function safeSet(k, v) {
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {}
+    if (!isApplyingRemoteSync && isSyncableKey(k) && KP.sync && typeof KP.sync.scheduleAutoSync === "function") {
+      KP.sync.scheduleAutoSync();
+    }
+  }
   function esc(s) { return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
   function formatRich(s) {
     return esc(s)
@@ -1215,10 +1226,14 @@
     return out;
   }
   function saveIncomingItem(data) {
+    data.updatedAt = Date.now();
+    if (!data.addedAt) data.addedAt = data.updatedAt;
+    if (KP.sync && typeof KP.sync.clearItemDeleted === "function") KP.sync.clearItemDeleted(data.id, data.mode);
     const idx = library.findIndex(x => x.id === data.id && x.mode === data.mode);
     let merged = false;
     if (idx !== -1) {
       library[idx] = mergeItems(library[idx], data);
+      library[idx].updatedAt = Date.now();
       data = library[idx]; merged = true;
     } else {
       library.push(data);
@@ -2063,6 +2078,7 @@
           </div>
           <button type="button" class="btn btn-danger btn-sm" data-del-plan="${esc(plan.id)}">🗑️ حذف از برنامه</button>`;
         row.querySelector("[data-del-plan]").onclick = () => {
+          if (KP.sync && typeof KP.sync.markPlanDeleted === "function") KP.sync.markPlanDeleted(plan.id);
           customPlans = customPlans.filter(x => x.id !== plan.id);
           safeSet(PLANS_KEY, customPlans);
           switchTab("planner");
@@ -3404,6 +3420,60 @@
       });
     }
 
+    function buildFullExportPayload() {
+      const progAll = {};
+      library.forEach(l => { progAll[l.id] = getProg(l.id); });
+      return {
+        version: "Ketabkhan_Pro_v1",
+        library,
+        progress: progAll,
+        checked: checkedMap,
+        omitted: Array.from(omittedSet),
+        start: startCfg,
+        customPlans,
+        customPlanTicks,
+        aiChats: safeGet("kp_ai_chats_v1", {}),
+        date: new Date().toISOString()
+      };
+    }
+
+    function applySyncedPayload(p) {
+      if (!p || typeof p !== "object") return;
+      isApplyingRemoteSync = true;
+      try {
+        if (Array.isArray(p.library)) { library = p.library; safeSet(LIB_KEY, library); }
+        if (p.progress) Object.keys(p.progress).forEach(id => saveProg(id, p.progress[id]));
+        if (p.checked) { checkedMap = p.checked; safeSet(CHK_KEY, checkedMap); }
+        if (Array.isArray(p.omitted)) { omittedSet = new Set(p.omitted); safeSet(OMIT_KEY, Array.from(omittedSet)); }
+        if (p.start) { startCfg = p.start; safeSet(START_KEY, startCfg); }
+        if (Array.isArray(p.customPlans)) { customPlans = p.customPlans; safeSet(PLANS_KEY, customPlans); }
+        if (p.customPlanTicks && typeof p.customPlanTicks === "object") { customPlanTicks = p.customPlanTicks; safeSet(PLAN_TICKS_KEY, customPlanTicks); }
+        if (p.aiChats && typeof p.aiChats === "object") {
+          safeSet("kp_ai_chats_v1", p.aiChats);
+          if (KP.ai && typeof KP.ai.reloadChats === "function") KP.ai.reloadChats();
+        }
+        if (KP.ai && typeof KP.ai.refreshThreads === "function") KP.ai.refreshThreads();
+      } finally {
+        isApplyingRemoteSync = false;
+      }
+      if (!currentItem) {
+        currentTodayDay = computeFirstPendingDay();
+        switchTab(activeTab);
+      }
+    }
+
+    if (KP.sync && typeof KP.sync.init === "function") {
+      KP.sync.init({
+        safeGet,
+        safeSet,
+        exportPayload: buildFullExportPayload,
+        applyPayload: applySyncedPayload,
+        mergeItems,
+        showToast,
+        toFa
+      });
+    }
+
     if ("speechSynthesis" in window) {
       window.speechSynthesis.getVoices();
       window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
@@ -3649,8 +3719,10 @@
             unit: pendingPdfFile.name,
             fileName: pendingPdfFile.name,
             fileSize: pendingPdfFile.size,
-            addedAt: Date.now()
+            addedAt: Date.now(),
+            updatedAt: Date.now()
           };
+          if (KP.sync && typeof KP.sync.clearItemDeleted === "function") KP.sync.clearItemDeleted(id, "pdf");
           library.push(item);
           safeSet(LIB_KEY, library);
           if (KP.ai && typeof KP.ai.refreshThreads === "function") KP.ai.refreshThreads();
@@ -3687,16 +3759,7 @@
 
     // پشتیبان‌گیری و بازیابی یکپارچه (همه کتاب‌ها + زبان + برنامه ۲۱ روزه + هایلایت‌ها و نشانک‌ها!)
     document.getElementById("btnBackupAll").onclick = () => {
-      const progAll = {};
-      library.forEach(l => { progAll[l.id] = getProg(l.id); });
-      const pack = {
-        version: "Ketabkhan_Pro_v1",
-        library, progress: progAll,
-        checked: checkedMap, omitted: Array.from(omittedSet), start: startCfg,
-        customPlans, customPlanTicks,
-        aiChats: safeGet("kp_ai_chats_v1", {}),
-        date: new Date().toISOString()
-      };
+      const pack = buildFullExportPayload();
       const blob = new Blob([JSON.stringify(pack, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -3792,6 +3855,7 @@
       if (dl) {
         if (confirm("مطمئنی این مورد از کتابخانه حذف شود؟")) {
           const [id, mode] = dl.dataset.del.split("|");
+          if (KP.sync && typeof KP.sync.markItemDeleted === "function") KP.sync.markItemDeleted(id, mode);
           library = library.filter(x => !(x.id === id && x.mode === mode));
           safeSet(LIB_KEY, library);
           if (mode === "pdf") deletePdfBlob(id);

@@ -139,7 +139,7 @@ fn open_external_url(url: &str) {
 }
 
 fn snapshot_mtimes(dir: &Path) -> HashMap<String, SystemTime> {
-    let watched = ["index.html", "style.css", "schedule.js", "ai.js", "app.js"];
+    let watched = ["index.html", "style.css", "schedule.js", "ai.js", "sync.js", "app.js"];
     let mut map = HashMap::new();
     for name in watched {
         if let Ok(meta) = fs::metadata(dir.join(name)) {

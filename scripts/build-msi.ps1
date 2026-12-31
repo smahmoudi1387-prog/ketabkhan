@@ -47,7 +47,7 @@ if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageWebDir | Out-Null
 
 Copy-Item $ReleaseExe (Join-Path $StageDir "KetabkhanPro.exe")
-foreach ($asset in @("index.html", "style.css", "schedule.js", "ai.js", "app.js")) {
+foreach ($asset in @("index.html", "style.css", "schedule.js", "ai.js", "sync.js", "app.js")) {
   Copy-Item (Join-Path $RepoRoot $asset) (Join-Path $StageWebDir $asset)
 }
 
