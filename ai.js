@@ -7,10 +7,15 @@
   const API_KEY = "kp_gemini_key_v1";
   const MODEL_KEY = "kp_gemini_model_v1";
   const BASE_KEY = "kp_gemini_base_v1";
+  const CHATS_KEY = "kp_ai_chats_v1";
   const DEFAULT_MODEL = "gemini-3.8-flash";
   const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com";
+  const MAX_MSGS_PER_THREAD = 40;
+  const MAX_THREADS = 60;
 
-  let aiHistory = [];
+  // هر کتاب/درس/PDF تاریخچه گفتگوی اختصاصی و ذخیره‌شده خودش را دارد
+  let chatStore = {};
+  let activeThreadKey = "global";
   let cachedActiveModels = [];
 
   let ctx = {
@@ -57,6 +62,109 @@
     const model = normalizeModelName((modelInput && modelInput.value) || ctx.safeGet(MODEL_KEY, DEFAULT_MODEL)) || DEFAULT_MODEL;
     const baseUrl = normalizeBaseUrl((baseInput && baseInput.value) || ctx.safeGet(BASE_KEY, DEFAULT_BASE_URL));
     return { apiKey, model, baseUrl };
+  }
+
+  /* ===== مدیریت تاریخچه چت جداگانه برای هر کتاب / درس / PDF ===== */
+  function loadChatStore() {
+    const raw = ctx.safeGet(CHATS_KEY, {});
+    chatStore = (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+  }
+
+  function persistChatStore() {
+    const keys = Object.keys(chatStore);
+    if (keys.length > MAX_THREADS) {
+      keys
+        .sort((a, b) => (chatStore[b].updatedAt || 0) - (chatStore[a].updatedAt || 0))
+        .slice(MAX_THREADS)
+        .forEach(k => delete chatStore[k]);
+    }
+    ctx.safeSet(CHATS_KEY, chatStore);
+  }
+
+  function getThreadMeta(item) {
+    if (!item) {
+      return { key: "global", title: "صفحه اصلی و برنامه‌ریزی", scopeLabel: "چت عمومی کتابخانه" };
+    }
+    if (item._isLiveAuto) {
+      return { key: "review:live", title: "مرور هوشمند فلش‌کارت", scopeLabel: "چت اختصاصی مرور لغات" };
+    }
+    if (item.mode === "pdf") {
+      return {
+        key: "pdf:" + item.id,
+        title: item.book + (item.author ? " — " + item.author : ""),
+        scopeLabel: "چت اختصاصی این PDF"
+      };
+    }
+    if (item.mode === "book") {
+      const bookKey = (item.book || item.id || "book").trim();
+      return {
+        key: "book:" + bookKey,
+        title: item.book + " — " + item.unit,
+        scopeLabel: "چت اختصاصی کتاب «" + bookKey + "»"
+      };
+    }
+    return {
+      key: (item.mode || "lesson") + ":" + (item.id || item.unit),
+      title: item.book + " — " + item.unit,
+      scopeLabel: "چت اختصاصی این درس"
+    };
+  }
+
+  function getThreadMessages(key) {
+    const rec = chatStore[key];
+    return rec && Array.isArray(rec.messages) ? rec.messages : [];
+  }
+
+  function pushThreadMessage(key, role, text) {
+    if (!chatStore[key] || !Array.isArray(chatStore[key].messages)) {
+      chatStore[key] = { messages: [], updatedAt: Date.now() };
+    }
+    chatStore[key].messages.push({ role, text });
+    if (chatStore[key].messages.length > MAX_MSGS_PER_THREAD) {
+      chatStore[key].messages = chatStore[key].messages.slice(-MAX_MSGS_PER_THREAD);
+    }
+    chatStore[key].updatedAt = Date.now();
+    persistChatStore();
+  }
+
+  function popLastUserMessage(key) {
+    const rec = chatStore[key];
+    if (!rec || !Array.isArray(rec.messages) || !rec.messages.length) return;
+    if (rec.messages[rec.messages.length - 1].role === "user") {
+      rec.messages.pop();
+      rec.updatedAt = Date.now();
+      persistChatStore();
+    }
+  }
+
+  function renderActiveThread() {
+    const box = document.getElementById("aiMsgs");
+    if (!box) return;
+    const item = ctx.getCurrentItem();
+    const meta = getThreadMeta(item);
+    activeThreadKey = meta.key;
+
+    const msgs = getThreadMessages(activeThreadKey);
+    box.innerHTML = "";
+
+    if (!msgs.length) {
+      const welcome = document.createElement("div");
+      welcome.className = "ai-bubble ai-bot";
+      welcome.innerHTML =
+        `<strong>💬 ${ctx.esc(meta.scopeLabel)}</strong><br>` +
+        `هر سؤالی درباره <strong>${ctx.esc(meta.title)}</strong> داری بپرس؛ این گفتگو جدا از سایر کتاب‌ها و درس‌ها ذخیره می‌شود! 😊<br>` +
+        `<span style="font-size:0.78rem; color:var(--muted);">(هر جمله‌ای از متن را هم انتخاب کنی دکمه «🤖 AI» ظاهر می‌شود.)</span>`;
+      box.appendChild(welcome);
+      return;
+    }
+
+    msgs.forEach(m => {
+      const div = document.createElement("div");
+      div.className = "ai-bubble " + (m.role === "user" ? "ai-user" : "ai-bot");
+      div.innerHTML = ctx.formatRich(m.text);
+      box.appendChild(div);
+    });
+    box.scrollTop = box.scrollHeight;
   }
 
   function setConnStatus(state, message) {
@@ -120,14 +228,19 @@
 
   function scoreModelPriority(id) {
     const m = id.toLowerCase();
-    if (!m.startsWith("gemini-")) return 0;
-    if (m.includes("embedding") || m.includes("imagen") || m.includes("veo") || m.includes("tts") || m.includes("audio") || m.includes("robotics") || m.includes("computer-use")) return 1;
-    if (m.includes("flash") && !m.includes("lite") && !m.includes("thinking") && !m.includes("exp")) return 100;
-    if (m.includes("flash") && !m.includes("exp")) return 90;
-    if (m.includes("flash")) return 80;
-    if (m.includes("pro") && !m.includes("exp")) return 70;
-    if (m.includes("pro")) return 60;
-    return 40;
+    if (m.includes("embedding") || m.includes("imagen") || m.includes("veo") || m.includes("tts") || m.includes("audio") || m.includes("robotics") || m.includes("computer-use") || m.includes("aqa")) return 1;
+    if (m.includes("neon") || m.includes("helium") || m.includes("carbon") || m.includes("hydrogen") || m.includes("argon")) return 120;
+    if (m.startsWith("gemini-4")) return 115;
+    if (m.startsWith("gemini-3") && m.includes("flash")) return 110;
+    if (m.startsWith("gemini-3")) return 105;
+    if (m.startsWith("gemini-") && m.includes("flash") && !m.includes("lite") && !m.includes("thinking") && !m.includes("exp")) return 100;
+    if (m.startsWith("gemini-") && m.includes("flash") && !m.includes("exp")) return 92;
+    if (m.startsWith("gemini-") && m.includes("flash")) return 85;
+    if (m.startsWith("gemini-") && m.includes("pro") && !m.includes("exp")) return 75;
+    if (m.startsWith("gemini-") && m.includes("pro")) return 65;
+    if (m.startsWith("gemini-")) return 50;
+    if (m.startsWith("gemma-")) return 35;
+    return 10;
   }
 
   function sortModels(models) {
@@ -147,7 +260,7 @@
     const wrap = document.getElementById("aiModelChips");
     if (!wrap) return;
     wrap.innerHTML = "";
-    const top = sortModels(models).filter(m => scoreModelPriority(m.id) >= 40).slice(0, 6);
+    const top = sortModels(models).filter(m => scoreModelPriority(m.id) >= 35).slice(0, 10);
     if (!top.length) {
       wrap.classList.add("hidden");
       return;
@@ -172,7 +285,7 @@
     });
   }
 
-  /* ===== آپدیت زمینه دستیار AI ===== */
+  /* ===== آپدیت زمینه و سوییچ خودکار چت اختصاصی هر کتاب/درس ===== */
   function updateContext() {
     const lbl = document.getElementById("aiContextLabel");
     const chips = document.getElementById("aiQuickChips");
@@ -180,18 +293,22 @@
     chips.innerHTML = "";
 
     const currentItem = ctx.getCurrentItem();
+    const meta = getThreadMeta(currentItem);
+    const prevKey = activeThreadKey;
+    const msgCount = getThreadMessages(meta.key).length;
+
     let quick = [];
     if (!currentItem) {
-      lbl.textContent = "زمینه: کتابخانه و برنامه‌ریزی";
+      lbl.textContent = "💬 " + meta.scopeLabel + (msgCount ? ` (${ctx.toFa(msgCount)} پیام)` : "");
       quick = ["چطور لغات سخت را بهتر حفظ کنم؟", "برای مرور امروز راهنماییم کن"];
     } else if (currentItem.mode === "pdf") {
-      lbl.textContent = "زمینه PDF: " + currentItem.book + (currentItem.author ? " — " + currentItem.author : "");
+      lbl.textContent = "💬 PDF: " + currentItem.book + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
       quick = ["این مبحث را خیلی ساده برایم توضیح بده", "۵ سؤال تستی از این بخش بساز", "نکات کلیدی این فصل را فهرست کن"];
     } else if (currentItem.mode === "book") {
-      lbl.textContent = "زمینه کتاب: " + currentItem.book + " — " + currentItem.unit;
+      lbl.textContent = "💬 کتاب: " + currentItem.book + " — " + currentItem.unit + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
       quick = ["نقد اصلی مورخان مدرن به این فصل چیه؟", "این فصل را در ۵ نکته خلاصه کن", "نقش ایران در این ماجرا چطور بود؟"];
     } else {
-      lbl.textContent = "زمینه زبان: " + currentItem.book + " — " + currentItem.unit;
+      lbl.textContent = "💬 درس: " + currentItem.book + " — " + currentItem.unit + (msgCount ? ` (${ctx.toFa(msgCount)})` : "");
       quick = ["این گرامر را با ۳ مثال ساده توضیح بده", "۵ تست جدید از همین فصل بساز", "تله‌های مهم این فصل را بگو"];
     }
 
@@ -209,9 +326,14 @@
       };
       chips.appendChild(b);
     });
+
+    // اگر کتاب/درس عوض شده یا هنوز رندر نشده، چت اختصاصی همان کتاب را باز کن
+    if (prevKey !== meta.key || !document.getElementById("aiMsgs").children.length) {
+      renderActiveThread();
+    }
   }
 
-  /* ===== دستیار زنده AI Studio (API مستقیم + کشف خودکار مدل + پل بدون کلید) ===== */
+  /* ===== دستیار زنده AI Studio (API مستقیم + کشف صفحه‌بندی‌شده مدل‌ها + پل بدون کلید) ===== */
   function getLiveContextSnippet() {
     const currentItem = ctx.getCurrentItem();
     if (!currentItem) return "کاربر در صفحه اصلی کتابخانه هوشمند مطالعه و زبان است. به فارسی روان، دقیق و خلاصه پاسخ بده.";
@@ -257,28 +379,37 @@
       btn.disabled = true;
       btn.textContent = "⏳ در حال دریافت...";
     }
-    setConnStatus("warn", "⏳ در حال بررسی اتصال و دریافت مدل‌ها...");
+    setConnStatus("warn", "⏳ در حال بررسی اتصال و دریافت کامل مدل‌ها...");
 
     try {
-      const res = await fetch(`${baseUrl}/v1beta/models?key=${encodeURIComponent(apiKey)}`);
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const errMsg = (data.error && data.error.message) || ("HTTP " + res.status);
-        const err = new Error(errMsg);
-        err.httpStatus = res.status;
-        throw err;
+      // دریافت همه صفحات مدل‌ها (pageSize=100 + دنبال کردن nextPageToken تا ۵ صفحه)
+      const collected = [];
+      const seenIds = new Set();
+      let pageToken = "";
+      for (let page = 0; page < 5; page++) {
+        let url = `${baseUrl}/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`;
+        if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
+        const res = await fetch(url);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const errMsg = (data.error && data.error.message) || ("HTTP " + res.status);
+          const err = new Error(errMsg);
+          err.httpStatus = res.status;
+          throw err;
+        }
+        const batch = Array.isArray(data.models) ? data.models : [];
+        batch.forEach(m => {
+          if (!Array.isArray(m.supportedGenerationMethods) || !m.supportedGenerationMethods.includes("generateContent")) return;
+          const id = normalizeModelName(m.name);
+          if (!id || seenIds.has(id)) return;
+          seenIds.add(id);
+          collected.push({ id, label: m.displayName || "" });
+        });
+        if (!data.nextPageToken) break;
+        pageToken = data.nextPageToken;
       }
 
-      const rawModels = Array.isArray(data.models) ? data.models : [];
-      const supported = sortModels(
-        rawModels
-          .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
-          .map(m => ({
-            id: normalizeModelName(m.name),
-            label: m.displayName || ""
-          }))
-          .filter(m => m.id)
-      );
+      const supported = sortModels(collected);
 
       if (!supported.length) {
         setConnStatus("warn", "⚠️ هیچ مدل فعالی با پشتیبانی generateContent پیدا نشد");
@@ -369,15 +500,27 @@
       return;
     }
 
-    // ذخیره خودکار تنظیمات جدید کاربر در صورت تغییر
     ctx.safeSet(API_KEY, apiKey);
     ctx.safeSet(MODEL_KEY, model);
     if (baseUrl !== DEFAULT_BASE_URL) ctx.safeSet(BASE_KEY, baseUrl);
 
+    const threadKey = getThreadMeta(ctx.getCurrentItem()).key;
+    activeThreadKey = threadKey;
+
     inp.value = "";
+    // اگر هنوز پیام خوش‌آمد اولیه داخل باکس بود و هیچ پیامی ذخیره نبود، پاکش کن تا گفتگو تمیز شروع شود
+    if (!getThreadMessages(threadKey).length) {
+      const box = document.getElementById("aiMsgs");
+      if (box) box.innerHTML = "";
+    }
+
     appendAiBubble("user", q);
     const loading = appendAiBubble("bot", "⏳ در حال پاسخ از Gemini...");
-    aiHistory.push({ role: "user", parts: [{ text: q }] });
+    pushThreadMessage(threadKey, "user", q);
+
+    const contents = getThreadMessages(threadKey)
+      .slice(-12)
+      .map(m => ({ role: m.role === "user" ? "user" : "model", parts: [{ text: m.text }] }));
 
     const btnSend = document.getElementById("btnSendAiLive");
     if (btnSend) btnSend.disabled = true;
@@ -385,9 +528,8 @@
     try {
       let data;
       try {
-        data = await callGenerateContent(baseUrl, apiKey, model, aiHistory.slice(-10));
+        data = await callGenerateContent(baseUrl, apiKey, model, contents);
       } catch (firstErr) {
-        // اگر مدل انتخاب‌شده 404 داد، خودکار مدل‌های فعال حساب را بگیر و با بهترین مدل Flash دوباره تلاش کن!
         const isNotFound = firstErr && (firstErr.httpStatus === 404 || String(firstErr.message || "").toLowerCase().includes("not found"));
         if (!isNotFound) throw firstErr;
 
@@ -396,7 +538,7 @@
         if (!disc.ok || !disc.selectedModel || disc.selectedModel === model) throw firstErr;
 
         model = disc.selectedModel;
-        data = await callGenerateContent(baseUrl, apiKey, model, aiHistory.slice(-10));
+        data = await callGenerateContent(baseUrl, apiKey, model, contents);
         ctx.showToast(`✅ خودکار به مدل فعال «${model}» سوئیچ شد!`);
       }
 
@@ -404,13 +546,11 @@
         ? data.candidates[0].content.parts.map(p => p.text || "").join("\n")
         : "پاسخی دریافت نشد.";
       if (loading) loading.innerHTML = ctx.formatRich(reply);
-      aiHistory.push({ role: "model", parts: [{ text: reply }] });
+      pushThreadMessage(threadKey, "model", reply);
       setConnStatus("ok", "🟢 متصل — مدل: " + model);
+      updateContext();
     } catch (err) {
-      // حذف پیام ناموفق از تاریخچه تا مکالمه بعدی خراب نشود
-      if (aiHistory.length && aiHistory[aiHistory.length - 1].role === "user") {
-        aiHistory.pop();
-      }
+      popLastUserMessage(threadKey);
       const diag = diagnoseApiError(err && err.message, err && err.httpStatus);
       setConnStatus("err", "🔴 " + diag.short);
       if (loading) {
@@ -448,8 +588,15 @@
     ctx.showToast("🤖 متن انتخاب‌شده در دستیار AI قرار گرفت!");
   }
 
+  function reloadChats() {
+    loadChatStore();
+    renderActiveThread();
+    updateContext();
+  }
+
   function init(deps) {
     ctx = Object.assign(ctx, deps || {});
+    loadChatStore();
 
     const keyInput = document.getElementById("inpApiKey");
     const modelInput = document.getElementById("selAiModel");
@@ -491,10 +638,12 @@
     }
     if (btnClear) {
       btnClear.onclick = () => {
-        aiHistory = [];
-        const msgs = document.getElementById("aiMsgs");
-        if (msgs) msgs.innerHTML = "";
-        appendAiBubble("bot", "چت پاک شد! سؤالت را بپرس 😊");
+        const key = getThreadMeta(ctx.getCurrentItem()).key;
+        delete chatStore[key];
+        persistChatStore();
+        renderActiveThread();
+        updateContext();
+        ctx.showToast("🧹 چت همین بخش پاک شد (چت سایر کتاب‌ها محفوظ است).");
       };
     }
     if (btnSave) {
@@ -539,19 +688,24 @@
     }
     if (btnSendWeb) {
       btnSendWeb.onclick = () => {
-        const q = (promptIn && promptIn.value.trim()) || "لطفاً درباره این بخش توضیح بده.";
+        const promptInEl = document.getElementById("aiPromptIn");
+        const q = (promptInEl && promptInEl.value.trim()) || "لطفاً درباره این بخش توضیح بده.";
         const currentItem = ctx.getCurrentItem();
         const full = `[زمینه مطالعه: ${currentItem ? currentItem.book + " — " + currentItem.unit : "عمومی"}]\nسؤال من: ${q}`;
         ctx.copyTextReliable(full);
         window.open("https://aistudio.google.com/", "_blank", "noopener");
       };
     }
+
+    renderActiveThread();
   }
 
   KP.ai = {
     DEFAULT_MODEL,
+    CHATS_KEY,
     init,
     updateContext,
+    reloadChats,
     openWithPrompt,
     askSelection,
     sendLiveAi,

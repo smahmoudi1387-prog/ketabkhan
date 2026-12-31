@@ -1,6 +1,6 @@
 [package]
 name = "ketabkhan-pro"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Ketabkhan Pro - Smart Persian Reading & Study Library (WebView2 Desktop Shell)"
 

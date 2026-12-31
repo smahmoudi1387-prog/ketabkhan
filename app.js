@@ -2864,6 +2864,7 @@
         version: "Ketabkhan_Pro_v1",
         library, progress: progAll,
         checked: checkedMap, omitted: Array.from(omittedSet), start: startCfg,
+        aiChats: safeGet("kp_ai_chats_v1", {}),
         date: new Date().toISOString()
       };
       const blob = new Blob([JSON.stringify(pack, null, 2)], { type: "application/json" });
@@ -2871,7 +2872,7 @@
       const a = document.createElement("a");
       a.href = url; a.download = "Ketabkhan_Backup.json"; a.click();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
-      showToast("💾 پشتیبان یکپارچه دانلود شد! (شامل کتاب‌ها، هایلایت‌ها و یادداشت‌ها)");
+      showToast("💾 پشتیبان یکپارچه دانلود شد! (شامل کتاب‌ها، هایلایت‌ها، یادداشت‌ها و چت‌ها)");
     };
     document.getElementById("inpRestoreAll").onchange = ev => {
       const f = ev.target.files[0]; if (!f) return;
@@ -2884,6 +2885,10 @@
           if (p.checked) { checkedMap = p.checked; safeSet(CHK_KEY, checkedMap); }
           if (Array.isArray(p.omitted)) { omittedSet = new Set(p.omitted); safeSet(OMIT_KEY, Array.from(omittedSet)); }
           if (p.start) { startCfg = p.start; safeSet(START_KEY, startCfg); }
+          if (p.aiChats && typeof p.aiChats === "object") {
+            safeSet("kp_ai_chats_v1", p.aiChats);
+            if (KP.ai && typeof KP.ai.reloadChats === "function") KP.ai.reloadChats();
+          }
           currentTodayDay = computeFirstPendingDay();
           switchTab(activeTab);
           showToast("✅ کل اطلاعات، فصل‌ها، هایلایت‌ها و تیک‌ها با موفقیت بازیابی شد!");
