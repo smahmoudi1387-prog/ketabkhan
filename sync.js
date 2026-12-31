@@ -138,13 +138,19 @@
     if (setupDet && !token) setupDet.open = true;
   }
 
-  function diagnoseGhError(status, msg) {
-    const lower = String(msg || "").toLowerCase();
+  function diagnoseGhError(status, msg, token) {
+    const raw = String(msg || "");
+    const lower = raw.toLowerCase();
+    const isFineGrained = String(token || "").startsWith("github_pat_");
+
     if (status === 401 || lower.includes("bad credentials")) {
-      return "توکن GitHub نامعتبر یا منقضی است. یک توکن جدید با تیک gist بساز و پیست کن.";
+      return "توکن GitHub نامعتبر یا منقضی است. یک توکن Classic جدید (شروع با ghp_) بساز و پیست کن.";
+    }
+    if (isFineGrained && (status === 403 || lower.includes("resource not accessible"))) {
+      return "این توکن از نوع Fine-grained (شروع با github_pat_) است و GitHub روی آن اجازه دسترسی به Gist را نمی‌دهد! حتماً از لینک «ساخت توکن کلاسیک» بالا یک توکن Classic (شروع با ghp_) با تیک gist بساز.";
     }
     if (status === 403 || lower.includes("scope") || lower.includes("resource not accessible")) {
-      return "توکن واردشده دسترسی gist ندارد. هنگام ساخت توکن، تیک گزینه gist را بزن.";
+      return "توکن واردشده دسترسی gist ندارد. یک توکن Classic (شروع با ghp_) بساز و مطمئن شو تیک گزینه gist خورده باشد." + (raw ? " [" + raw + "]" : "");
     }
     if (status === 404) {
       return "فایل ابری قبلی پیدا نشد؛ دوباره تلاش کن تا خودکار ساخته شود.";
@@ -152,7 +158,7 @@
     if (lower.includes("failed to fetch") || lower.includes("network")) {
       return "اتصال اینترنت به GitHub برقرار نیست (تغییراتت محلی ذخیره شدند).";
     }
-    return msg || ("خطای ارتباط با GitHub (" + (status || "شبکه") + ")");
+    return raw || ("خطای ارتباط با GitHub (" + (status || "شبکه") + ")");
   }
 
   async function ghFetch(token, url, opts) {
@@ -352,16 +358,18 @@
     }
     if (isSyncing) return { ok: false, busy: true };
 
+    if (token.startsWith("github_pat_")) {
+      const msg = "این توکن از نوع Fine-grained (شروع با github_pat_) است و GitHub روی آن اجازه ساخت Gist نمی‌دهد! حتماً از لینک «ساخت توکن کلاسیک» بالا یک توکن Classic (شروع با ghp_) با تیک gist بساز.";
+      updateSyncUI("err", msg);
+      if (!opts.silent) ctx.showToast("❌ توکن باید از نوع Classic (شروع با ghp_) باشد!");
+      return { ok: false, error: msg };
+    }
+
     isSyncing = true;
     updateSyncUI("syncing", opts.silent ? "همگام‌سازی خودکار..." : "در حال دریافت و ادغام با ابر GitHub...");
 
     try {
-      // اگر نام کاربری را هنوز نداریم، یک‌بار چک کن تا اعتبار توکن هم تأیید شود
       let userLogin = getMeta().userLogin;
-      if (!userLogin || opts.verifyUser) {
-        const user = await ghFetch(token, `${GH_API}/user`);
-        userLogin = (user && user.login) || "";
-      }
 
       const localPack = Object.assign({}, ctx.exportPayload(), {
         updatedAt: Math.max(lastLocalChangeAt, getMeta().lastSyncAt || 0),
@@ -373,10 +381,11 @@
       let gistId = existing ? existing.id : "";
 
       if (existing) {
+        if (existing.owner && existing.owner.login) userLogin = existing.owner.login;
         const remotePack = await readGistContent(existing);
         merged = mergePayloads(localPack, remotePack);
         // ذخیره نسخه ادغام‌شده روی ابر
-        await ghFetch(token, `${GH_API}/gists/${encodeURIComponent(gistId)}`, {
+        const patched = await ghFetch(token, `${GH_API}/gists/${encodeURIComponent(gistId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -386,6 +395,7 @@
             }
           })
         });
+        if (patched && patched.owner && patched.owner.login) userLogin = patched.owner.login;
       } else {
         const created = await ghFetch(token, `${GH_API}/gists`, {
           method: "POST",
@@ -399,6 +409,7 @@
           })
         });
         gistId = created.id;
+        if (created && created.owner && created.owner.login) userLogin = created.owner.login;
         ctx.safeSet(GIST_KEY, gistId);
       }
 
@@ -415,7 +426,7 @@
       }
       return { ok: true, count: (merged.library || []).length, gistId, userLogin };
     } catch (err) {
-      const msg = diagnoseGhError(err && err.httpStatus, err && err.message);
+      const msg = diagnoseGhError(err && err.httpStatus, err && err.message, token);
       updateSyncUI("err", msg);
       if (!opts.silent) ctx.showToast("❌ " + msg);
       return { ok: false, error: msg };
