@@ -1,0 +1,1578 @@
+(function (global) {
+  "use strict";
+
+  const KP = (global.Ketabkhan = global.Ketabkhan || {});
+  const { UNITS, J_MONTHS, J_DAYS, SCHEDULE, toFa, calcJalali } = KP;
+
+  /* ===== کلیدهای سازگار با نسخه‌های قبلی (اطلاعات قبلی حفظ می‌شود!) ===== */
+  const LIB_KEY = "zv_library_v1";
+  const CHK_KEY = "zaban30_checked_v2";
+  const OMIT_KEY = "zaban30_omitted_v2";
+  const START_KEY = "zaban30_start_v2";
+  const THEME_KEY = "kp_theme_v1";
+  const FONT_KEY = "kp_font_v1";
+
+  let library = [];
+  let checkedMap = {};
+  let omittedSet = new Set();
+  let startCfg = { month: 9, day: 11 }; // پیش‌فرض: ۱۱ دی
+  let activeTab = "today";
+  let engSubTab = "all";
+  let selectedBookTitle = null;
+  let currentItem = null;
+  let currentTodayDay = 1;
+  const themeList = ["light", "sepia", "dark"];
+  let currentTheme = "light";
+  let readerFont = 16;
+
+  let speechQueue = [], isSpeaking = false;
+  let examTimerId = null, examSecLeft = 0, examSubmitted = false, examAnswers = {};
+
+  function safeGet(k, fb) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fb; } catch (e) { return fb; } }
+  function safeSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  function esc(s) { return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+  function formatRich(s) {
+    return esc(s)
+      .replace(/`([^`]+)`/g, '<span class="en">$1</span>')
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\n/g, "<br>");
+  }
+  function showToast(msg) {
+    const t = document.getElementById("toast");
+    if (!t) return;
+    t.textContent = msg; t.classList.add("show");
+    clearTimeout(t._tm); t._tm = setTimeout(() => t.classList.remove("show"), 2700);
+  }
+  function copyTextReliable(text, fallbackArea) {
+    if (fallbackArea) { fallbackArea.value = text; fallbackArea.select(); }
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) {}
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => showToast("✅ کپی شد!")).catch(() => showToast(ok ? "✅ کپی شد!" : "متن آماده کپی است."));
+    } else {
+      showToast(ok ? "✅ کپی شد!" : "متن آماده کپی است.");
+    }
+  }
+
+  function updateAiContext() {
+    if (KP.ai && typeof KP.ai.updateContext === "function") KP.ai.updateContext();
+  }
+
+  /* ===== تم و فونت ===== */
+  function applyTheme(t) {
+    currentTheme = t;
+    document.body.classList.remove("theme-sepia", "theme-dark");
+    if (t === "sepia") document.body.classList.add("theme-sepia");
+    if (t === "dark") document.body.classList.add("theme-dark");
+    safeSet(THEME_KEY, t);
+    const lbl = t === "sepia" ? "📜 کرم" : t === "dark" ? "🌙 شب" : "☀️ روشن";
+    document.getElementById("btnTheme").textContent = lbl;
+  }
+  function applyFont(px) {
+    readerFont = Math.max(13, Math.min(23, px));
+    document.documentElement.style.setProperty("--reader-size", readerFont + "px");
+    safeSet(FONT_KEY, readerFont);
+  }
+
+  /* ===== سیستم صوتی ضدباگ ===== */
+  function stopSpeech() {
+    speechQueue = []; isSpeaking = false;
+    try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch (e) {}
+  }
+  function speakText(text, rate) {
+    rate = rate || 1;
+    if (!text || !("speechSynthesis" in window)) {
+      showToast("مرورگر از پخش صدا پشتیبانی نمی‌کند؛ از 🌐 استفاده کن.");
+      return;
+    }
+    stopSpeech();
+    const vs = window.speechSynthesis.getVoices() || [];
+    const enV = vs.find(v => v.lang === "en-US") || vs.find(v => v.lang && v.lang.toLowerCase().startsWith("en"));
+    if (vs.length > 0 && !enV) showToast("صدای انگلیسی نصب نیست؛ از دکمه 🌐 استفاده کن.");
+    const parts = String(text).match(/[^.!?]+[.!?]*/g) || [String(text)];
+    speechQueue = parts.map(p => p.trim()).filter(Boolean);
+    isSpeaking = true;
+    function next() {
+      if (!isSpeaking || !speechQueue.length) { isSpeaking = false; return; }
+      const u = new SpeechSynthesisUtterance(speechQueue.shift());
+      u.lang = enV ? enV.lang : "en-US";
+      if (enV) u.voice = enV;
+      u.rate = rate;
+      u.onend = () => { if (isSpeaking) next(); };
+      u.onerror = () => { isSpeaking = false; };
+      window.speechSynthesis.speak(u);
+    }
+    next();
+  }
+  function gTrans(w) { return "https://translate.google.com/?sl=en&tl=fa&text=" + encodeURIComponent(w) + "&op=translate"; }
+
+  /* ===== پیشرفت و پیدا کردن درس از روی کد برنامه ===== */
+  function getProg(id) { return safeGet("zv_prog_" + id, { known: {}, hard: {}, wrong: {}, notes: {} }); }
+  function saveProg(id, p) { safeSet("zv_prog_" + id, p); }
+
+  function detectEngGroup(item) {
+    if (item.mode === "exam") return "exam";
+    if (item.mode === "review") return "review";
+    const b = (item.book || "").toLowerCase(), id = (item.id || "").toLowerCase();
+    if (b.includes("interchange") || id.startsWith("ic")) return "interchange";
+    if (b.includes("interaction") || id.startsWith("int")) return "interactions";
+    return "other";
+  }
+
+  function findLessonByCode(code) {
+    const mIC = code.match(/^IC\s*U(\d+)$/i);
+    const mINT = code.match(/^INT\s*Ch(\d+)$/i);
+    return library.find(x => {
+      if (x.mode !== "lesson") return false;
+      const idL = (x.id || "").toLowerCase(), bL = (x.book || "").toLowerCase(), uL = (x.unit || "").toLowerCase();
+      if (mIC) {
+        const n = parseInt(mIC[1], 10), p = String(n).padStart(2, "0");
+        return idL === "ic1_u" + p || idL === "ic1_u" + n || (bL.includes("interchange") && new RegExp("\\bunit\\s*" + n + "\\b", "i").test(uL));
+      }
+      if (mINT) {
+        const n = parseInt(mINT[1], 10), p = String(n).padStart(2, "0");
+        return idL === "int1_ch" + p || idL === "int1_ch" + n || (bL.includes("interaction") && new RegExp("\\bchapter\\s*" + n + "\\b", "i").test(uL));
+      }
+      return false;
+    });
+  }
+
+  function computeFirstPendingDay() {
+    for (let i = 0; i < SCHEDULE.length; i++) {
+      const d = SCHEDULE[i];
+      const active = d.tasks.map((t, idx) => {
+        const rem = t.units.length ? t.units.filter(u => !omittedSet.has(u)) : [];
+        if (t.units.length && !rem.length) return null;
+        return `d${d.day}_t${idx}`;
+      }).filter(Boolean);
+      if (active.length && active.some(id => !checkedMap[id])) return d.day;
+    }
+    return 1;
+  }
+
+  /* ===== پارس و ادغام هوشمند JSON ===== */
+  function parseJsonInput(raw) {
+    let s = String(raw || "").trim();
+    const f = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (f) s = f[1].trim();
+    const a = s.indexOf("{"), b = s.lastIndexOf("}");
+    if (a !== -1 && b > a) s = s.slice(a, b + 1);
+    const obj = JSON.parse(s);
+    if (!obj || typeof obj !== "object") throw new Error("ساختار JSON معتبر نیست.");
+    if (!obj.id) obj.id = "item_" + Date.now();
+    if (!obj.mode) obj.mode = obj.sections ? "book" : "lesson";
+    if (!obj.book) obj.book = obj.mode === "book" ? "کتاب مطالعه" : "زبان انگلیسی";
+    if (!obj.unit) obj.unit = obj.title || obj.id;
+    return obj;
+  }
+  function mergeItems(o, n) {
+    const out = Object.assign({}, o, n);
+    function mArr(key, fn) {
+      const A = Array.isArray(o[key]) ? o[key] : [], B = Array.isArray(n[key]) ? n[key] : [];
+      if (!B.length) return A;
+      const map = new Map();
+      A.forEach(x => map.set(fn(x), x)); B.forEach(x => map.set(fn(x), x));
+      return Array.from(map.values());
+    }
+    out.vocab = mArr("vocab", x => (x.w || "").toLowerCase());
+    out.grammar = mArr("grammar", x => x.title || JSON.stringify(x));
+    out.readings = mArr("readings", x => x.title || JSON.stringify(x));
+    out.patterns = mArr("patterns", x => x.en || JSON.stringify(x));
+    out.exercises = mArr("exercises", x => x.title || JSON.stringify(x));
+    out.traps = mArr("traps", x => x.title || x.text || JSON.stringify(x));
+    out.quiz = mArr("quiz", x => x.q || JSON.stringify(x));
+    out.sections = mArr("sections", x => x.title || JSON.stringify(x));
+    out.characters = mArr("characters", x => x.name || JSON.stringify(x));
+    out.timeline = mArr("timeline", x => (x.date || "") + (x.title || ""));
+    out.discussions = mArr("discussions", x => typeof x === "string" ? x : (x.q || JSON.stringify(x)));
+    out.takeaways = mArr("takeaways", x => String(x));
+    return out;
+  }
+  function saveIncomingItem(data) {
+    const idx = library.findIndex(x => x.id === data.id && x.mode === data.mode);
+    let merged = false;
+    if (idx !== -1) {
+      library[idx] = mergeItems(library[idx], data);
+      data = library[idx]; merged = true;
+    } else {
+      library.push(data);
+    }
+    safeSet(LIB_KEY, library);
+    showToast(merged ? "✅ بخش جدید با فصل موجود ادغام شد!" : "✅ با موفقیت در کتابخانه ذخیره شد!");
+    openItem(data);
+  }
+
+  /* ===== تولید فلش‌کارت هوشمند زنده از نقاط ضعف ===== */
+  function launchLiveReviewDeck(unitCodes) {
+    const targetLessons = [];
+    unitCodes.forEach(c => {
+      const f = findLessonByCode(c);
+      if (f && !targetLessons.includes(f)) targetLessons.push(f);
+    });
+    const pool = targetLessons.length ? targetLessons : library.filter(x => x.mode === "lesson");
+    const hardVocab = [];
+    const seen = new Set();
+    pool.forEach(l => {
+      const p = getProg(l.id);
+      (l.vocab || []).forEach(v => {
+        if ((p.hard[v.w] || !p.known[v.w]) && !seen.has(v.w.toLowerCase())) {
+          seen.add(v.w.toLowerCase());
+          hardVocab.push(Object.assign({}, v, { _srcId: l.id, _srcUnit: l.unit }));
+        }
+      });
+    });
+    if (!hardVocab.length) {
+      showToast("🎉 عالیه! هیچ لغت تیک‌نخورده یا سختی در این فصل‌ها نمانده!");
+      return;
+    }
+    const virtualReview = {
+      id: "live_review_" + Date.now(),
+      mode: "review",
+      _isLiveAuto: true,
+      book: "مرور هوشمند ترکیبی (Interleaving)",
+      unit: "فلش‌کارت زنده لغات سخت و تیک‌نخورده (" + hardVocab.length + " لغت)",
+      vocab: hardVocab.slice(0, 35),
+      quiz: []
+    };
+    openItem(virtualReview);
+  }
+
+  /* ===== سوئیچ تب‌های اصلی ===== */
+  function switchTab(tab) {
+    stopSpeech(); clearInterval(examTimerId);
+    currentItem = null;
+    activeTab = tab;
+    document.getElementById("readProgress").style.width = "0%";
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+    updateAiContext();
+    const root = document.getElementById("appRoot");
+    root.innerHTML = "";
+    if (tab === "today") renderTodayHub(root);
+    else if (tab === "english") renderEnglishShelf(root);
+    else if (tab === "books") renderBookShelf(root);
+    else if (tab === "planner") renderFullPlanner(root);
+    window.scrollTo(0, 0);
+  }
+
+  /* ===== تب ۱: خانه و برنامه امروز (با دکمه‌های مستقیم مرور!) ===== */
+  function renderTodayHub(root) {
+    const dObj = SCHEDULE.find(x => x.day === currentTodayDay) || SCHEDULE[0];
+    const dateStr = calcJalali(startCfg.month, startCfg.day, dObj.day - 1);
+    const examStr = calcJalali(startCfg.month, startCfg.day, 21);
+
+    // محاسبه آمار کل زبان
+    let totalT = 0, doneT = 0;
+    SCHEDULE.forEach(d => d.tasks.forEach((t, i) => {
+      const rem = t.units.length ? t.units.filter(u => !omittedSet.has(u)) : [];
+      if (t.units.length && !rem.length) return;
+      totalT++; if (checkedMap[`d${d.day}_t${i}`]) doneT++;
+    }));
+    const pct = totalT ? Math.round((doneT / totalT) * 100) : 0;
+
+    const hero = document.createElement("section");
+    hero.className = "today-hero";
+    hero.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+        <div>
+          <span class="badge b-green">روز ${toFa(dObj.day)} از ۲۱ — ${dateStr}</span>
+          <span class="badge b-amber">امتحان هدف: ${examStr}</span>
+          <h1 style="margin:6px 0 2px; font-size:1.22rem;">🏠 برنامه مطالعه و مرور امروزت</h1>
+          <div style="font-size:0.84rem; color:var(--muted);">هر مرور دکمه مستقیم دارد — مستقیم می‌بردت سر دقیقاً همان بخش بدون گشتن!</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-sm" id="btnPrevDay">▶ روز قبل</button>
+          <button class="btn btn-sm" id="btnNextDay">روز بعد ◀</button>
+        </div>
+      </div>
+      <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+      <div style="font-size:0.8rem; color:var(--muted); margin-top:4px;">پیشرفت کل برنامه ۲۱ روزه: <strong>${toFa(pct)}%</strong> (${toFa(doneT)} از ${toFa(totalT)} کار)</div>`;
+    root.appendChild(hero);
+
+    hero.querySelector("#btnPrevDay").onclick = () => { currentTodayDay = Math.max(1, currentTodayDay - 1); switchTab("today"); };
+    hero.querySelector("#btnNextDay").onclick = () => { currentTodayDay = Math.min(21, currentTodayDay + 1); switchTab("today"); };
+
+    // کارهای امروز
+    const todayCard = document.createElement("section");
+    todayCard.className = "card";
+    todayCard.innerHTML = `<h2 style="margin:0 0 12px; font-size:1.08rem;">🎯 لیست کارهای روز ${toFa(dObj.day)} (${dObj.phase})</h2>`;
+
+    let activeCount = 0;
+    dObj.tasks.forEach((t, idx) => {
+      const rem = t.units.length ? t.units.filter(u => !omittedSet.has(u)) : [];
+      if (t.units.length && !rem.length) return;
+      activeCount++;
+      const tid = `d${dObj.day}_t${idx}`;
+      const isChk = !!checkedMap[tid];
+
+      const row = document.createElement("div");
+      row.className = `task-item ${t.type} ${isChk ? "checked" : ""}`;
+
+      const left = document.createElement("label");
+      left.style.display = "flex"; left.style.alignItems = "center"; left.style.gap = "8px"; left.style.cursor = "pointer"; left.style.flex = "1";
+      const cb = document.createElement("input");
+      cb.type = "checkbox"; cb.checked = isChk;
+      cb.style.width = "18px"; cb.style.height = "18px";
+      cb.onchange = () => { checkedMap[tid] = cb.checked; safeSet(CHK_KEY, checkedMap); renderTodayHubWrapper(); };
+
+      const txt = document.createElement("span");
+      txt.className = "task-label";
+      txt.innerHTML = esc(t.prefix) + " " + rem.map(u => `<span class="en unit-pill">${esc(u)}</span>`).join("") + (t.note ? ` <span class="en" style="font-size:0.82rem;">${esc(t.note)}</span>` : "");
+      left.appendChild(cb); left.appendChild(txt);
+      row.appendChild(left);
+
+      // دکمه‌های اقدام مستقیم هوشمند!
+      const actWrap = document.createElement("div");
+      actWrap.className = "btn-row";
+
+      if (t.type === "new" && rem.length) {
+        rem.forEach(code => {
+          const found = findLessonByCode(code);
+          const b = document.createElement("button");
+          if (found) {
+            b.className = "btn btn-primary btn-sm";
+            b.textContent = "📖 باز کردن " + code;
+            b.onclick = () => openItem(found);
+          } else {
+            b.className = "btn btn-sm";
+            b.textContent = "➕ افزودن " + code;
+            b.onclick = () => openAddModal();
+          }
+          actWrap.appendChild(b);
+        });
+      } else if (t.type === "rev1") {
+        rem.forEach(code => {
+          const found = findLessonByCode(code);
+          const b = document.createElement("button");
+          b.className = found ? "btn btn-primary btn-sm" : "btn btn-sm";
+          b.textContent = found ? `🟢 مرور ۱ (${code})` : `➕ ${code} نیست`;
+          b.onclick = () => found ? openItem(found, { hideFa: true, vocabFilter: "unknown", scrollTo: "#sec-vocab" }) : openAddModal();
+          actWrap.appendChild(b);
+        });
+      } else if (t.type === "rev2") {
+        rem.forEach(code => {
+          const found = findLessonByCode(code);
+          const b = document.createElement("button");
+          b.className = found ? "btn btn-primary btn-sm" : "btn btn-sm";
+          b.textContent = found ? `🔵 آزمونک تصادفی (${code})` : `➕ ${code} نیست`;
+          b.onclick = () => found ? openItem(found, { shuffleQuiz: true, scrollTo: "#sec-quiz" }) : openAddModal();
+          actWrap.appendChild(b);
+        });
+      } else if (t.type === "rev3") {
+        const b = document.createElement("button");
+        b.className = "btn btn-primary btn-sm";
+        b.textContent = "🟣 شروع فلش‌کارت هوشمند";
+        b.onclick = () => launchLiveReviewDeck(rem);
+        actWrap.appendChild(b);
+      } else if (t.type === "exam") {
+        const b = document.createElement("button");
+        b.className = "btn btn-sm";
+        b.textContent = "➕ وارد کردن آزمون JSON";
+        b.onclick = () => openAddModal();
+        actWrap.appendChild(b);
+      }
+
+      row.appendChild(actWrap);
+      todayCard.appendChild(row);
+    });
+
+    if (!activeCount) {
+      todayCard.innerHTML += `<div style="color:var(--muted);">همه فصل‌های این روز جزو حذفیات استاد بوده‌اند! برو روز بعد ◀</div>`;
+    }
+    root.appendChild(todayCard);
+
+    // دسترسی سریع به مرور ۵ دقیقه قبل خواب + آخرین کتاب مطالعه
+    const quickRow = document.createElement("div");
+    quickRow.style.display = "grid"; quickRow.style.gridTemplateColumns = "repeat(auto-fit, minmax(260px, 1fr))"; quickRow.style.gap = "14px";
+
+    const sleepCard = document.createElement("div");
+    sleepCard.className = "card";
+    sleepCard.innerHTML = `
+      <h3 style="margin:0 0 6px; font-size:1rem;">🌙 مرور ۵ دقیقه‌ای قبل از خواب</h3>
+      <p style="font-size:0.84rem; color:var(--muted); margin:0 0 10px;">کل لغات سخت 🚩 و تیک‌نخورده از تمام یونیت‌های زبان را یک‌جا با فلش‌کارت صوتی مرور کن!</p>
+      <button class="btn btn-primary btn-sm" id="btnSleepDeck">🃏 شروع فلش‌کارت تمام لغات سخت</button>`;
+    sleepCard.querySelector("#btnSleepDeck").onclick = () => launchLiveReviewDeck(UNITS);
+
+    const books = library.filter(x => x.mode === "book");
+    const bookCard = document.createElement("div");
+    bookCard.className = "card";
+    bookCard.innerHTML = `
+      <h3 style="margin:0 0 6px; font-size:1rem;">📚 کتابخانه مطالعه آزاد (${toFa(books.length)} فصل)</h3>
+      <p style="font-size:0.84rem; color:var(--muted); margin:0 0 10px;">کتاب‌های تاریخی و مطالعاتی (مثل «محمد» اثر رودنسون و هر کتاب آینده) با ظاهر کرم کتابی و نقد علمی.</p>
+      <button class="btn btn-sm" id="btnJumpBooks">📖 رفتن به قفسه کتاب‌ها</button>`;
+    bookCard.querySelector("#btnJumpBooks").onclick = () => switchTab("books");
+
+    quickRow.appendChild(sleepCard);
+    quickRow.appendChild(bookCard);
+    root.appendChild(quickRow);
+
+    function renderTodayHubWrapper() {
+      const r = document.getElementById("appRoot"); r.innerHTML = ""; renderTodayHub(r);
+    }
+  }
+
+  /* ===== تب ۲: قفسه زبان انگلیسی (جداشده به کتاب‌ها!) ===== */
+  function renderEnglishShelf(root) {
+    const engItems = library.filter(x => x.mode !== "book").sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
+    const counts = {
+      all: engItems.length,
+      interchange: engItems.filter(x => detectEngGroup(x) === "interchange").length,
+      interactions: engItems.filter(x => detectEngGroup(x) === "interactions").length,
+      exam: engItems.filter(x => x.mode === "exam").length,
+      review: engItems.filter(x => x.mode === "review").length
+    };
+
+    const card = document.createElement("section");
+    card.className = "card";
+    card.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:14px;">
+        <div>
+          <h2 style="margin:0; font-size:1.15rem;">🇬🇧 کتابخانه زبان انگلیسی</h2>
+          <div style="font-size:0.83rem; color:var(--muted);">فصل‌های Interchange و Interactions خودکار جدا و مرتب می‌شوند.</div>
+        </div>
+        <button class="btn btn-primary btn-sm" id="btnAutoFlash">🃏 فلش‌کارت همه لغات سخت</button>
+      </div>
+      <div class="btn-row" style="margin-bottom:14px;">
+        <button class="btn btn-sm ${engSubTab === "all" ? "btn-primary" : ""}" data-es="all">همه (${toFa(counts.all)})</button>
+        <button class="btn btn-sm ${engSubTab === "interchange" ? "btn-primary" : ""}" data-es="interchange">📘 Interchange 1 (${toFa(counts.interchange)})</button>
+        <button class="btn btn-sm ${engSubTab === "interactions" ? "btn-primary" : ""}" data-es="interactions">📙 Interactions 1 (${toFa(counts.interactions)})</button>
+        <button class="btn btn-sm ${engSubTab === "exam" ? "btn-primary" : ""}" data-es="exam">📝 آزمون‌ها (${toFa(counts.exam)})</button>
+        <button class="btn btn-sm ${engSubTab === "review" ? "btn-primary" : ""}" data-es="review">🔁 مرورها (${toFa(counts.review)})</button>
+      </div>
+      <div class="shelf-grid" id="engGrid"></div>`;
+    root.appendChild(card);
+
+    card.querySelector("#btnAutoFlash").onclick = () => launchLiveReviewDeck(UNITS);
+    card.querySelectorAll("[data-es]").forEach(b => b.onclick = () => { engSubTab = b.dataset.es; switchTab("english"); });
+
+    const filtered = engItems.filter(x => engSubTab === "all" || detectEngGroup(x) === engSubTab);
+    const grid = card.querySelector("#engGrid");
+    if (!filtered.length) {
+      grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:26px; color:var(--muted);">موردی در این قفسه نیست. با دکمه «➕ افزودن JSON» بالا اضافه کن!</div>`;
+      return;
+    }
+    filtered.forEach(item => {
+      const grp = detectEngGroup(item);
+      const spineCls = grp === "interchange" ? "spine-0" : grp === "interactions" ? "spine-1" : grp === "exam" ? "spine-4" : "spine-3";
+      const prog = getProg(item.id);
+      const vt = (item.vocab || []).length, vd = (item.vocab || []).filter(v => prog.known[v.w]).length;
+      const pct = vt ? Math.round((vd / vt) * 100) : 0;
+
+      const el = document.createElement("div");
+      el.className = "book-cover-card";
+      el.innerHTML = `
+        <div class="book-spine ${spineCls}">
+          <span class="badge" style="background:rgba(255,255,255,0.2); color:#fff;">${grp === "exam" ? "📝 آزمون" : grp === "review" ? "🔁 مرور" : esc(item.book)}</span>
+          <div style="font-weight:800; font-size:0.95rem; line-height:1.4;">${esc(item.unit)}</div>
+        </div>
+        <div class="book-meta">
+          <div>
+            ${vt ? `<div style="font-size:0.8rem; color:var(--muted);">لغات بلدشده: ${toFa(vd)} از ${toFa(vt)} (${toFa(pct)}%)</div><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : `<div style="font-size:0.8rem; color:var(--muted);">${(item.quiz || []).length} سؤال تعاملی</div>`}
+          </div>
+          <div class="btn-row" style="justify-content:space-between;">
+            <button class="btn btn-primary btn-sm" data-open="${esc(item.id)}|${esc(item.mode)}">باز کردن</button>
+            <button class="btn btn-danger btn-sm" data-del="${esc(item.id)}|${esc(item.mode)}">حذف</button>
+          </div>
+        </div>`;
+      grid.appendChild(el);
+    });
+  }
+
+  /* ===== تب ۳: قفسه کتابخانه مطالعه (فیدیبو-استایل برای رودنسون و هر کتاب آینده!) ===== */
+  function renderBookShelf(root) {
+    const bookChapters = library.filter(x => x.mode === "book").sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
+    const grouped = new Map();
+    bookChapters.forEach(ch => {
+      const key = ch.book || "کتاب بدون عنوان";
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(ch);
+    });
+
+    const card = document.createElement("section");
+    card.className = "card";
+
+    if (selectedBookTitle && grouped.has(selectedBookTitle)) {
+      const chs = grouped.get(selectedBookTitle);
+      card.innerHTML = `
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:14px;">
+          <div>
+            <button class="btn btn-sm" id="btnBackShelf">▶ بازگشت به همه کتاب‌ها</button>
+            <h2 style="margin:8px 0 2px; font-size:1.15rem;">📖 ${esc(selectedBookTitle)}</h2>
+            ${chs[0].author ? `<div style="font-size:0.84rem; color:var(--muted);">نویسنده / مترجم: ${esc(chs[0].author)}</div>` : ""}
+          </div>
+          <span class="badge b-green">${toFa(chs.length)} فصل موجود</span>
+        </div>
+        <div id="bookChList" style="display:flex; flex-direction:column; gap:10px;"></div>`;
+      root.appendChild(card);
+      card.querySelector("#btnBackShelf").onclick = () => { selectedBookTitle = null; switchTab("books"); };
+
+      const list = card.querySelector("#bookChList");
+      chs.forEach(ch => {
+        const p = getProg(ch.id);
+        const isRead = !!p.readDone;
+        const row = document.createElement("div");
+        row.className = "box";
+        row.style.display = "flex"; row.style.flexWrap = "wrap"; row.style.justifyContent = "space-between"; row.style.alignItems = "center"; row.style.gap = "10px";
+        row.innerHTML = `
+          <div>
+            <div style="font-weight:800; font-size:0.98rem;">${isRead ? "✅ " : "📄 "}${esc(ch.unit)}</div>
+            <div style="font-size:0.82rem; color:var(--muted);">${ch.pages ? "صفحات کتاب: " + esc(ch.pages) + " | " : ""}${(ch.sections || []).length} زیربخش تحلیلی</div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" data-open="${esc(ch.id)}|book">📖 مطالعه فصل</button>
+            <button class="btn btn-danger btn-sm" data-del="${esc(ch.id)}|book">حذف</button>
+          </div>`;
+        list.appendChild(row);
+      });
+      return;
+    }
+
+    card.innerHTML = `
+      <div style="margin-bottom:14px;">
+        <h2 style="margin:0; font-size:1.15rem;">📚 کتابخانه مطالعه آزاد (تاریخ، علوم، کتاب‌های دیگر)</h2>
+        <div style="font-size:0.84rem; color:var(--muted);">هر کتابی با پرامپت JSON اضافه کنی، جلد و قفسه اختصاصی خودش را می‌سازد و فصل‌هایش مرتب زیر هم جمع می‌شوند.</div>
+      </div>
+      <div class="shelf-grid" id="booksGrid"></div>`;
+    root.appendChild(card);
+
+    const grid = card.querySelector("#booksGrid");
+    if (!grouped.size) {
+      grid.innerHTML = `
+        <div style="grid-column:1/-1; text-align:center; padding:30px 10px; color:var(--muted);">
+          <div style="font-size:2.2rem;">📚</div>
+          <strong>هنوز کتاب مطالعه‌ای اضافه نکرده‌ای!</strong><br>
+          پرامپت JSON کتاب «محمد» (یا هر کتاب دیگر) را به AI Studio بده و JSON هر فصل را با «➕ افزودن JSON» اینجا ذخیره کن!
+        </div>`;
+      return;
+    }
+
+    let si = 0;
+    grouped.forEach((chs, title) => {
+      const doneCh = chs.filter(c => getProg(c.id).readDone).length;
+      const pct = Math.round((doneCh / chs.length) * 100);
+      const el = document.createElement("div");
+      el.className = "book-cover-card";
+      el.innerHTML = `
+        <div class="book-spine spine-${(si++ % 5)}">
+          <span class="badge" style="background:rgba(255,255,255,0.22); color:#fff;">📖 کتاب مطالعه</span>
+          <div style="font-weight:800; font-size:1rem; line-height:1.45;">${esc(title)}</div>
+        </div>
+        <div class="book-meta">
+          <div>
+            ${chs[0].author ? `<div style="font-size:0.8rem; color:var(--muted); margin-bottom:4px;">${esc(chs[0].author)}</div>` : ""}
+            <div style="font-size:0.82rem;">${toFa(chs.length)} فصل (${toFa(doneCh)} خوانده‌شده)</div>
+            <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          </div>
+          <button class="btn btn-primary btn-sm" style="width:100%; justify-content:center;">ورود به فهرست فصل‌ها</button>
+        </div>`;
+      el.onclick = () => { selectedBookTitle = title; switchTab("books"); };
+      grid.appendChild(el);
+    });
+  }
+
+  /* ===== تب ۴: نقشه کامل ۲۱ روزه + حذفیات استاد + تاریخ شروع ===== */
+  function renderFullPlanner(root) {
+    const ctrl = document.createElement("section");
+    ctrl.className = "card";
+    ctrl.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+        <h2 style="margin:0; font-size:1.12rem;">📅 تنظیمات برنامه ۲۱ روزه و حذفیات استاد</h2>
+        <div class="btn-row" style="font-size:0.84rem;">
+          <span>شروع از:</span>
+          <input type="number" id="pDay" min="1" max="31" value="${startCfg.day}" style="width:58px; padding:4px 6px; border-radius:7px; border:1px solid var(--border); background:var(--soft); color:var(--text);" />
+          <select id="pMonth" style="padding:4px 8px; border-radius:7px; border:1px solid var(--border); background:var(--soft); color:var(--text);"></select>
+          <button class="btn btn-danger btn-sm" id="btnResetTicks">🔄 ریست تیک‌ها</button>
+        </div>
+      </div>
+      <details style="margin-top:12px;">
+        <summary style="cursor:pointer; font-weight:700;">✂️ مدیریت حذفیات استاد (${toFa(omittedSet.size)} فصل حذف‌شده)</summary>
+        <div class="chip-wrap" id="pChips"></div>
+        <div class="btn-row" style="margin-top:10px;">
+          <button class="btn btn-primary btn-sm" id="btnCopyOmit">📋 کپی فرمان «حذف» برای AI Studio</button>
+          <button class="btn btn-sm" id="btnClearOmit">پاک کردن حذفیات</button>
+        </div>
+      </details>`;
+    root.appendChild(ctrl);
+
+    const selM = ctrl.querySelector("#pMonth");
+    J_MONTHS.forEach((m, i) => {
+      const o = document.createElement("option"); o.value = i; o.textContent = m;
+      if (i === startCfg.month) o.selected = true;
+      selM.appendChild(o);
+    });
+    function updDate() {
+      const m = parseInt(selM.value, 10);
+      let d = parseInt(ctrl.querySelector("#pDay").value, 10) || 1;
+      d = Math.max(1, Math.min(J_DAYS[m], d));
+      startCfg = { month: m, day: d }; safeSet(START_KEY, startCfg); switchTab("planner");
+    }
+    selM.onchange = updDate; ctrl.querySelector("#pDay").onchange = updDate;
+    ctrl.querySelector("#btnResetTicks").onclick = () => {
+      if (confirm("همه تیک‌های ۲۱ روزه پاک شوند؟")) { checkedMap = {}; safeSet(CHK_KEY, checkedMap); switchTab("planner"); }
+    };
+
+    const chips = ctrl.querySelector("#pChips");
+    UNITS.forEach(u => {
+      const el = document.createElement("div");
+      el.className = "chip" + (omittedSet.has(u) ? " omitted" : "");
+      el.textContent = u;
+      el.onclick = () => {
+        if (omittedSet.has(u)) omittedSet.delete(u); else omittedSet.add(u);
+        safeSet(OMIT_KEY, Array.from(omittedSet)); switchTab("planner");
+      };
+      chips.appendChild(el);
+    });
+    ctrl.querySelector("#btnCopyOmit").onclick = () => {
+      const arr = Array.from(omittedSet);
+      if (!arr.length) { showToast("هیچ فصلی برای حذف انتخاب نشده."); return; }
+      copyTextReliable("حذف " + arr.join(", "));
+    };
+    ctrl.querySelector("#btnClearOmit").onclick = () => { omittedSet.clear(); safeSet(OMIT_KEY, []); switchTab("planner"); };
+
+    SCHEDULE.forEach(d => {
+      const active = d.tasks.map((t, idx) => {
+        const rem = t.units.length ? t.units.filter(u => !omittedSet.has(u)) : [];
+        if (t.units.length && !rem.length) return null;
+        return Object.assign({}, t, { rem, tid: `d${d.day}_t${idx}` });
+      }).filter(Boolean);
+      if (!active.length) return;
+
+      const doneC = active.filter(x => checkedMap[x.tid]).length;
+      const card = document.createElement("div");
+      card.className = "card";
+      card.style.opacity = doneC === active.length ? "0.75" : "1";
+      card.innerHTML = `
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+          <strong>📅 روز ${toFa(d.day)} — ${calcJalali(startCfg.month, startCfg.day, d.day - 1)}</strong>
+          <div class="btn-row">
+            <span class="badge ${d.finalWeek ? "b-amber" : "b-blue"}">${d.phase}</span>
+            <span style="font-size:0.8rem; color:var(--muted);">${toFa(doneC)}/${toFa(active.length)}</span>
+            <button class="btn btn-sm" data-jump-day="${d.day}">باز کردن در «امروز»</button>
+          </div>
+        </div>`;
+      active.forEach(t => {
+        const isC = !!checkedMap[t.tid];
+        const row = document.createElement("label");
+        row.className = `task-item ${t.type} ${isC ? "checked" : ""}`;
+        row.style.cursor = "pointer";
+        const cb = document.createElement("input");
+        cb.type = "checkbox"; cb.checked = isC;
+        cb.onchange = () => { checkedMap[t.tid] = cb.checked; safeSet(CHK_KEY, checkedMap); switchTab("planner"); };
+        const sp = document.createElement("span");
+        sp.className = "task-label"; sp.style.flex = "1";
+        sp.innerHTML = esc(t.prefix) + " " + t.rem.map(u => `<span class="en unit-pill">${esc(u)}</span>`).join("") + (t.note ? ` <span class="en" style="font-size:0.8rem;">${esc(t.note)}</span>` : "");
+        row.appendChild(cb); row.appendChild(sp);
+        card.appendChild(row);
+      });
+      card.querySelector("[data-jump-day]").onclick = () => { currentTodayDay = d.day; switchTab("today"); };
+      root.appendChild(card);
+    });
+  }
+
+  /* ===== باز کردن یک فصل (کتاب مطالعه / درس زبان / آزمون / مرور) ===== */
+  function openItem(item, opts) {
+    opts = opts || {};
+    stopSpeech(); clearInterval(examTimerId);
+    currentItem = item;
+    examSubmitted = false; examAnswers = {};
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    updateAiContext();
+
+    const root = document.getElementById("appRoot");
+    root.innerHTML = "";
+
+    if (item.mode === "book") {
+      renderBookReader(root, item);
+    } else if (item.mode === "review") {
+      renderReviewReader(root, item);
+    } else if (item.mode === "exam") {
+      renderExamReader(root, item);
+    } else {
+      renderLanguageReader(root, item, opts);
+    }
+
+    if (opts.scrollTo) {
+      setTimeout(() => {
+        const el = document.querySelector(opts.scrollTo);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 120);
+    } else {
+      window.scrollTo(0, 0);
+    }
+  }
+
+  /* ===== کتاب‌خوان حرفه‌ای (مخصوص کتاب رودنسون و کتاب‌های مطالعه آزاد!) ===== */
+  function renderBookReader(root, item) {
+    const prog = getProg(item.id);
+    if (!prog.notes) prog.notes = {};
+
+    const bar = document.createElement("div");
+    bar.className = "reader-toolbar no-print";
+    bar.innerHTML = `
+      <div class="btn-row">
+        <button class="btn btn-sm" id="btnBackBooks">▶ قفسه کتاب</button>
+        <div class="sec-nav">
+          ${(item.characters || []).length ? `<a href="#bk-chars">🎭 شخصیت‌ها</a>` : ""}
+          ${(item.timeline || []).length ? `<a href="#bk-time">⏳ خط زمانی</a>` : ""}
+          <a href="#bk-secs">📖 متن و نقد</a>
+          ${(item.takeaways || []).length ? `<a href="#bk-sum">🧠 جمع‌بندی</a>` : ""}
+          ${(item.discussions || []).length ? `<a href="#bk-disc">💬 گفتگو</a>` : ""}
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-sm" id="btnFontDec">A-</button>
+        <button class="btn btn-sm" id="btnFontInc">A+</button>
+        <button class="btn btn-sm" id="btnToggleAcc">📂 باز/بستن جزئیات</button>
+        <button class="btn btn-sm" id="btnPrintBook">🖨️ چاپ</button>
+        <button class="btn btn-sm" id="btnDlStandalone">⬇️ HTML</button>
+      </div>`;
+    root.appendChild(bar);
+
+    bar.querySelector("#btnBackBooks").onclick = () => { selectedBookTitle = item.book; switchTab("books"); };
+    bar.querySelector("#btnFontDec").onclick = () => applyFont(readerFont - 1);
+    bar.querySelector("#btnFontInc").onclick = () => applyFont(readerFont + 1);
+    let accOpen = false;
+    bar.querySelector("#btnToggleAcc").onclick = () => {
+      accOpen = !accOpen;
+      root.querySelectorAll("details.acc").forEach(d => d.open = accOpen);
+    };
+    bar.querySelector("#btnPrintBook").onclick = () => window.print();
+    bar.querySelector("#btnDlStandalone").onclick = exportStandaloneHtml;
+
+    // هدر فصل کتاب
+    const head = document.createElement("section");
+    head.className = "today-hero";
+    head.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:10px;">
+        <div>
+          <span class="badge b-amber">📖 ${esc(item.book)}</span>
+          ${item.pages ? `<span class="badge b-blue">صفحات چاپی: ${esc(item.pages)}</span>` : ""}
+          <h1 style="margin:6px 0 4px; font-size:1.3rem;">${esc(item.unit)}</h1>
+          ${item.author ? `<div style="font-size:0.84rem; color:var(--muted);">${esc(item.author)}</div>` : ""}
+        </div>
+        <label class="btn btn-sm no-print" style="margin:0;">
+          <input type="checkbox" id="cbBookDone" ${prog.readDone ? "checked" : ""} /> مطالعه تمام شد ✅
+        </label>
+      </div>`;
+    root.appendChild(head);
+    head.querySelector("#cbBookDone").onchange = function () {
+      const p = getProg(item.id); p.readDone = this.checked; saveProg(item.id, p);
+      showToast(this.checked ? "✅ این فصل به عنوان مطالعه‌شده ثبت شد!" : "وضعیت مطالعه برداشته شد.");
+    };
+
+    if (item.warning) {
+      const w = document.createElement("div"); w.className = "box-red";
+      w.innerHTML = "⚠️ <strong>هشدار خوانایی PDF:</strong> " + formatRich(item.warning);
+      root.appendChild(w);
+    }
+
+    // ۱. شناسنامه شخصیت‌ها / مفاهیم کلیدی (تاشو)
+    if ((item.characters || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "bk-chars";
+      const det = document.createElement("details"); det.className = "acc";
+      det.innerHTML = `<summary>🎭 کی به کیه؟ (شناسنامه شخصیت‌ها و مفاهیم کلیدی این فصل — ${toFa(item.characters.length)} مورد)</summary><div class="acc-body"></div>`;
+      const body = det.querySelector(".acc-body");
+      item.characters.forEach(c => {
+        body.innerHTML += `<div class="box" style="margin-bottom:8px;"><strong>${formatRich(c.name)}</strong> ${c.role ? `<span class="badge b-blue">${esc(c.role)}</span>` : ""}<div style="margin-top:4px;">${formatRich(c.desc)}</div></div>`;
+      });
+      sec.appendChild(det);
+      root.appendChild(sec);
+    }
+
+    // ۲. خط زمانی فصل
+    if ((item.timeline || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "bk-time";
+      sec.innerHTML = `<h2 style="margin:0 0 10px; font-size:1.1rem;">⏳ خط زمانی و نقشه مسیر فصل</h2><div class="timeline"></div>`;
+      const tl = sec.querySelector(".timeline");
+      item.timeline.forEach(t => {
+        tl.innerHTML += `<div class="tl-item">${t.date ? `<span class="badge b-amber">${esc(t.date)}</span> ` : ""}<strong>${formatRich(t.title)}</strong>${t.desc ? `<div style="font-size:0.92em; color:var(--muted);">${formatRich(t.desc)}</div>` : ""}</div>`;
+      });
+      root.appendChild(sec);
+    }
+
+    // ۳. زیربخش‌های اصلی (خلاصه شفاف + روایت کامل کتاب داخل آکاردئون + ۳ کادر نقد علمی + زاویه تاریخ ایران)
+    const secsWrap = document.createElement("div"); secsWrap.id = "bk-secs";
+    (item.sections || []).forEach((s, idx) => {
+      const card = document.createElement("section");
+      card.className = "card reader-text";
+      let h = `
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
+          <h2 style="margin:0; font-size:1.12rem; color:var(--primary);">${toFa(idx + 1)}. ${formatRich(s.title)}</h2>
+          ${s.pages ? `<span class="badge b-blue">ص ${esc(s.pages)}</span>` : ""}
+        </div>`;
+      if (s.summary) h += `<p style="margin:6px 0 10px;">${formatRich(s.summary)}</p>`;
+      if (s.fullText) {
+        h += `
+          <details class="acc">
+            <summary>📖 باز کردن روایت کامل و جزئیات کتاب ${s.pages ? `(ص ${esc(s.pages)})` : ""}</summary>
+            <div class="acc-body">${formatRich(s.fullText)}</div>
+          </details>`;
+      }
+      if (s.confirm) h += `<div class="box-green"><strong>✅ تأیید علمی:</strong><div style="margin-top:3px;">${formatRich(s.confirm)}</div></div>`;
+      if (s.critique) h += `<div class="box-amber"><strong>⚠️ نقد و اصلاح علمی (پژوهش‌های مدرن):</strong><div style="margin-top:3px;">${formatRich(s.critique)}</div></div>`;
+      if (s.complement) h += `<div class="box-purple"><strong>🧩 تکمیل داستان:</strong><div style="margin-top:3px;">${formatRich(s.complement)}</div></div>`;
+      if (s.specialBox && s.specialBox.text) {
+        h += `<div class="box-iran"><strong>${formatRich(s.specialBox.badge || "🇮🇷 زاویه تاریخ ایران (تحلیل عمیق)")}</strong><div style="margin-top:4px;">${formatRich(s.specialBox.text)}</div></div>`;
+      }
+      card.innerHTML = h;
+      secsWrap.appendChild(card);
+    });
+    root.appendChild(secsWrap);
+
+    // ۴. جمع‌بندی ۶۰ ثانیه
+    if ((item.takeaways || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "bk-sum";
+      sec.innerHTML = `<h2 style="margin:0 0 10px; font-size:1.1rem;">🧠 جمع‌بندی در ۶۰ ثانیه</h2><ul style="margin:0; padding-right:20px;">${item.takeaways.map(t => `<li style="margin-bottom:6px;">${formatRich(t)}</li>`).join("")}</ul>`;
+      root.appendChild(sec);
+    }
+
+    // ۵. ایستگاه گفتگو (ذخیره خودکار + کپی + ارسال مستقیم به چت زنده AI!)
+    if ((item.discussions || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text no-print"; sec.id = "bk-disc";
+      sec.innerHTML = `<h2 style="margin:0 0 6px; font-size:1.1rem;">💬 ایستگاه گفتگو: نظر تو چیه؟</h2><div style="font-size:0.84rem; color:var(--muted); margin-bottom:12px;">پاسخ‌هایت خودکار ذخیره می‌شوند؛ بعد می‌توانی کپی کنی یا همین‌جا مستقیم با دستیار AI بحث کنی!</div>`;
+      item.discussions.forEach((dq, i) => {
+        const qText = typeof dq === "string" ? dq : (dq.q || "");
+        const wrap = document.createElement("div");
+        wrap.style.marginBottom = "12px";
+        wrap.innerHTML = `<label style="display:block; font-weight:700; margin-bottom:5px;">${toFa(i + 1)}) ${formatRich(qText)}</label>`;
+        const ta = document.createElement("textarea");
+        ta.className = "field";
+        ta.placeholder = "تحلیل و نظرت را اینجا بنویس (ذخیره خودکار)...";
+        ta.value = prog.notes["q" + i] || "";
+        ta.oninput = () => { const p = getProg(item.id); if (!p.notes) p.notes = {}; p.notes["q" + i] = ta.value; saveProg(item.id, p); };
+        wrap.appendChild(ta);
+        sec.appendChild(wrap);
+      });
+
+      function compileDiscussionText() {
+        const p = getProg(item.id);
+        const lines = [`=== ایستگاه گفتگو: ${item.book} — ${item.unit} ===`];
+        item.discussions.forEach((dq, i) => {
+          const qText = typeof dq === "string" ? dq : (dq.q || "");
+          lines.push(`\nسؤال ${i + 1}: ${qText}`);
+          lines.push(`نظر من: ${(p.notes && p.notes["q" + i]) ? p.notes["q" + i] : "(پاسخی ننوشته‌ام)"}`);
+        });
+        lines.push("\nلطفاً مثل یک هم‌صحبت پژوهشگر و بی‌طرف، نظرهایم را نقد و بررسی کن و با سند تاریخی به چالش بکش.");
+        return lines.join("\n");
+      }
+
+      const btnBar = document.createElement("div");
+      btnBar.className = "btn-row";
+      const bCopy = document.createElement("button"); bCopy.className = "btn btn-primary"; bCopy.textContent = "📋 کپی نظرهای من برای بحث در چت";
+      const bLive = document.createElement("button"); bLive.className = "btn"; bLive.textContent = "🤖 ارسال مستقیم به دستیار زنده AI";
+      const outTa = document.createElement("textarea"); outTa.className = "field hidden"; outTa.style.marginTop = "8px"; outTa.readOnly = true;
+
+      bCopy.onclick = () => { outTa.classList.remove("hidden"); copyTextReliable(compileDiscussionText(), outTa); };
+      bLive.onclick = () => {
+        if (KP.ai && typeof KP.ai.openWithPrompt === "function") {
+          KP.ai.openWithPrompt(compileDiscussionText());
+        } else {
+          document.getElementById("aiDrawer").classList.add("open");
+          document.getElementById("aiPromptIn").value = compileDiscussionText();
+        }
+        showToast("متن نظرهایت در چت AI قرار گرفت؛ دکمه ارسال را بزن!");
+      };
+      btnBar.appendChild(bCopy); btnBar.appendChild(bLive);
+      sec.appendChild(btnBar); sec.appendChild(outTa);
+      root.appendChild(sec);
+    }
+  }
+
+  /* ===== جزوه‌خوان زبان انگلیسی (لغات صوتی، گرامر، ریدینگ، تمرین، آزمونک تصادفی) ===== */
+  function renderLanguageReader(root, item, opts) {
+    let hideFa = !!opts.hideFa;
+    let vocabFilter = opts.vocabFilter || "all";
+
+    const navItems = [];
+    if ((item.vocab || []).length) navItems.push(["#sec-vocab", "🟢 لغات"]);
+    if ((item.grammar || []).length) navItems.push(["#sec-grammar", "🔵 گرامر"]);
+    if ((item.readings || []).length) navItems.push(["#sec-readings", "🟣 ریدینگ"]);
+    if ((item.patterns || []).length) navItems.push(["#sec-patterns", "💬 مکالمه"]);
+    if ((item.exercises || []).length) navItems.push(["#sec-exercises", "✍️ تمرین PDF"]);
+    if ((item.traps || []).length) navItems.push(["#sec-traps", "⚠️ تله‌ها"]);
+    if ((item.quiz || []).length) navItems.push(["#sec-quiz", "🎯 آزمونک"]);
+    navItems.push(["#sec-report", "📋 گزارش"]);
+
+    const bar = document.createElement("div");
+    bar.className = "reader-toolbar no-print";
+    bar.innerHTML = `
+      <div class="btn-row">
+        <button class="btn btn-sm" id="btnBackEng">▶ قفسه زبان</button>
+        <div class="sec-nav">${navItems.map(x => `<a href="${x[0]}">${x[1]}</a>`).join("")}</div>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-sm" id="btnFDec">A-</button>
+        <button class="btn btn-sm" id="btnFInc">A+</button>
+        <button class="btn btn-sm" id="btnDlEng">⬇️ HTML</button>
+      </div>`;
+    root.appendChild(bar);
+    bar.querySelector("#btnBackEng").onclick = () => switchTab("english");
+    bar.querySelector("#btnFDec").onclick = () => applyFont(readerFont - 1);
+    bar.querySelector("#btnFInc").onclick = () => applyFont(readerFont + 1);
+    bar.querySelector("#btnDlEng").onclick = exportStandaloneHtml;
+
+    const hero = document.createElement("div");
+    hero.className = "today-hero";
+    hero.innerHTML = `
+      <span class="badge b-green">📘 جزوه سبک خیلی سبز</span>
+      <span class="badge b-blue">${esc(item.book)}</span>
+      <h1 style="margin:6px 0 4px; font-size:1.22rem;">${esc(item.unit)}</h1>
+      <div style="font-size:0.83rem; color:var(--muted);">🎧 دکمه 🔊 تلفظ آفلاین و 🌐 پشتیبان گوگل ترنسلیت است. هر سؤالی داشتی دکمه «🤖 بپرس از AI» گوشه پایین هست!</div>`;
+    root.appendChild(hero);
+
+    if (item.warning) {
+      const w = document.createElement("div"); w.className = "box-red";
+      w.innerHTML = "⚠️ " + formatRich(item.warning);
+      root.appendChild(w);
+    }
+
+    // ۱. لغات
+    if ((item.vocab || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "sec-vocab";
+      sec.innerHTML = `
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
+          <h2 style="margin:0; font-size:1.1rem;">🟢 بانک کامل لغات (${toFa(item.vocab.length)} لغت)</h2>
+          <span id="vPctBadge" class="badge b-green">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="vPctBar"></div></div>
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; margin:12px 0;">
+          <div class="btn-row">
+            <button class="btn btn-sm ${vocabFilter === "all" ? "btn-primary" : ""}" data-vf="all">همه</button>
+            <button class="btn btn-sm ${vocabFilter === "star" ? "btn-primary" : ""}" data-vf="star">⭐ حیاتی</button>
+            <button class="btn btn-sm ${vocabFilter === "unknown" ? "btn-primary" : ""}" data-vf="unknown">فقط بلد نیستم</button>
+            <button class="btn btn-sm ${vocabFilter === "hard" ? "btn-primary" : ""}" data-vf="hard">سخت‌ها 🚩</button>
+          </div>
+          <button class="btn btn-sm" id="btnHideFa">${hideFa ? "👁️ نمایش معنی فارسی" : "🙈 مخفی کردن معنی فارسی"}</button>
+        </div>
+        <div class="vocab-grid" id="vGrid"></div>`;
+      root.appendChild(sec);
+
+      const grid = sec.querySelector("#vGrid");
+      function drawV() {
+        const p = getProg(item.id);
+        const tot = item.vocab.length, kn = item.vocab.filter(v => p.known[v.w]).length;
+        const pc = tot ? Math.round((kn / tot) * 100) : 0;
+        sec.querySelector("#vPctBadge").textContent = `تسلط: ${toFa(kn)} از ${toFa(tot)} (${toFa(pc)}%)`;
+        sec.querySelector("#vPctBar").style.width = pc + "%";
+        grid.className = "vocab-grid" + (hideFa ? " hide-fa" : "");
+        grid.innerHTML = "";
+        item.vocab.forEach(v => {
+          const isK = !!p.known[v.w], isH = !!p.hard[v.w];
+          if (vocabFilter === "star" && !v.star) return;
+          if (vocabFilter === "unknown" && isK) return;
+          if (vocabFilter === "hard" && !isH) return;
+
+          const c = document.createElement("div");
+          c.className = "v-card" + (isK ? " is-known" : "") + (isH ? " is-hard" : "");
+          const top = document.createElement("div");
+          top.style.display = "flex"; top.style.justifyContent = "space-between"; top.style.gap = "6px";
+          top.innerHTML = `<div><span class="en" style="font-size:1.05rem; font-weight:800; color:var(--primary);">${esc(v.w)}</span> ${v.pos ? `<span class="badge b-blue">${esc(v.pos)}</span>` : ""} ${v.star ? "⭐" : ""}${v.pr ? `<div style="font-size:0.8rem; color:var(--muted);">${formatRich(v.pr)}</div>` : ""}</div>`;
+          const ab = document.createElement("div"); ab.className = "btn-row";
+          const bs = document.createElement("button"); bs.className = "btn-icon"; bs.textContent = "🔊"; bs.dataset.speak = v.w;
+          const bt = document.createElement("a"); bt.className = "btn-icon"; bt.textContent = "🌐"; bt.target = "_blank"; bt.rel = "noopener"; bt.href = gTrans(v.w);
+          ab.appendChild(bs); ab.appendChild(bt); top.appendChild(ab); c.appendChild(top);
+
+          const fa = document.createElement("div"); fa.className = "v-fa"; fa.style.fontWeight = "700"; fa.innerHTML = formatRich(v.fa);
+          c.appendChild(fa);
+          if (v.syn || v.ant) {
+            const sa = document.createElement("div"); sa.style.fontSize = "0.78rem"; sa.style.color = "var(--muted)";
+            sa.innerHTML = (v.syn ? `هم‌معنی: <span class="en">${esc(v.syn)}</span> ` : "") + (v.ant ? `| متضاد: <span class="en">${esc(v.ant)}</span>` : "");
+            c.appendChild(sa);
+          }
+          if (v.ex) {
+            const ex = document.createElement("div"); ex.style.background = "var(--card)"; ex.style.padding = "7px 9px"; ex.style.borderRadius = "8px"; ex.style.border = "1px solid var(--border)"; ex.style.fontSize = "0.84rem";
+            const r = document.createElement("div"); r.style.display = "flex"; r.style.justifyContent = "space-between"; r.style.gap = "5px";
+            r.innerHTML = `<div class="en-block">${esc(v.ex)}</div>`;
+            const eb = document.createElement("button"); eb.className = "btn-icon"; eb.textContent = "🔊"; eb.dataset.speak = v.ex;
+            r.appendChild(eb); ex.appendChild(r);
+            if (v.exFa) {
+              const exFaDiv = document.createElement("div");
+              exFaDiv.className = "v-ex-fa";
+              exFaDiv.style.color = "var(--muted)";
+              exFaDiv.style.marginTop = "2px";
+              exFaDiv.innerHTML = formatRich(v.exFa);
+              ex.appendChild(exFaDiv);
+            }
+            c.appendChild(ex);
+          }
+          const ft = document.createElement("div"); ft.style.display = "flex"; ft.style.justifyContent = "space-between"; ft.style.alignItems = "center";
+          const lb = document.createElement("label"); lb.style.display = "flex"; lb.style.alignItems = "center"; lb.style.gap = "5px"; lb.style.fontSize = "0.82rem"; lb.style.cursor = "pointer";
+          const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = isK;
+          cb.onchange = () => { const pr = getProg(item.id); pr.known[v.w] = cb.checked; if (cb.checked) delete pr.hard[v.w]; saveProg(item.id, pr); drawV(); };
+          lb.appendChild(cb); lb.appendChild(document.createTextNode("بلدم ✅"));
+          const hb = document.createElement("button"); hb.className = "btn btn-sm"; hb.textContent = isH ? "🚩 سخت است" : "سخت 🚩";
+          hb.onclick = () => { const pr = getProg(item.id); pr.hard[v.w] = !pr.hard[v.w]; if (pr.hard[v.w]) pr.known[v.w] = false; saveProg(item.id, pr); drawV(); };
+          ft.appendChild(lb); ft.appendChild(hb); c.appendChild(ft);
+          grid.appendChild(c);
+        });
+      }
+      sec.querySelectorAll("[data-vf]").forEach(b => b.onclick = () => {
+        vocabFilter = b.dataset.vf;
+        sec.querySelectorAll("[data-vf]").forEach(x => x.classList.remove("btn-primary"));
+        b.classList.add("btn-primary"); drawV();
+      });
+      sec.querySelector("#btnHideFa").onclick = function () {
+        hideFa = !hideFa;
+        this.textContent = hideFa ? "👁️ نمایش معنی فارسی" : "🙈 مخفی کردن معنی فارسی"; drawV();
+      };
+      drawV();
+    }
+
+    // ۲. گرامر
+    if ((item.grammar || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "sec-grammar";
+      sec.innerHTML = `<h2 style="margin:0 0 12px; font-size:1.1rem;">🔵 درسنامه گرامر و مهارت‌ها</h2>`;
+      item.grammar.forEach(g => {
+        const box = document.createElement("div"); box.className = "box";
+        let h = `<h3 style="margin:0 0 6px; font-size:0.98rem;">📌 ${formatRich(g.title)}</h3>`;
+        if (g.explain) h += `<p style="margin:4px 0;">${formatRich(g.explain)}</p>`;
+        if (g.formula) h += `<div class="box-blue"><strong>فرمول / قاعده:</strong> ${formatRich(g.formula)}</div>`;
+        (g.good || []).forEach(x => { h += `<div class="box-green">✅ <span class="en">${esc(x)}</span></div>`; });
+        (g.bad || []).forEach(x => { h += `<div class="box-red">❌ <span class="en" style="text-decoration:line-through;">${esc(x)}</span></div>`; });
+        if (g.tip) h += `<div class="box-amber">💡 <strong>نکته طلایی:</strong> ${formatRich(g.tip)}</div>`;
+        if (g.compare) h += `<div style="font-size:0.84rem; color:var(--muted); margin-top:6px;">🔄 ${formatRich(g.compare)}</div>`;
+        box.innerHTML = h; sec.appendChild(box);
+      });
+      root.appendChild(sec);
+    }
+
+    // ۳. ریدینگ‌ها
+    if ((item.readings || []).length) root.appendChild(buildReadingsBlock(item));
+
+    // ۴. مکالمه و رایتینگ
+    if ((item.patterns || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "sec-patterns";
+      sec.innerHTML = `<h2 style="margin:0 0 12px; font-size:1.1rem;">💬 الگوهای مکالمه و رایتینگ</h2>`;
+      item.patterns.forEach(pt => {
+        const row = document.createElement("div"); row.className = "box";
+        row.style.display = "flex"; row.style.justifyContent = "space-between"; row.style.alignItems = "center"; row.style.gap = "10px";
+        row.innerHTML = `<div style="flex:1;">${pt.category ? `<span class="badge b-blue">${esc(pt.category)}</span>` : ""}<div class="en-block" style="font-weight:700; margin-top:3px;">${esc(pt.en)}</div><div style="font-size:0.86rem; color:var(--muted);">${formatRich(pt.fa)}</div></div>`;
+        const b = document.createElement("button"); b.className = "btn-icon"; b.textContent = "🔊"; b.dataset.speak = pt.en;
+        row.appendChild(b); sec.appendChild(row);
+      });
+      root.appendChild(sec);
+    }
+
+    // ۵. تمرین‌های PDF
+    if ((item.exercises || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "sec-exercises";
+      sec.innerHTML = `<div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; margin-bottom:10px;"><h2 style="margin:0; font-size:1.1rem;">✍️ حل آموزشی تمرین‌های PDF</h2><div class="btn-row"><button class="btn btn-sm" id="exO">👁️ باز کردن همه</button><button class="btn btn-sm" id="exC">🙈 بستن همه</button></div></div>`;
+      item.exercises.forEach(ex => {
+        sec.innerHTML += `<h3 style="font-size:0.94rem; color:var(--primary); margin:12px 0 6px;">📌 ${formatRich(ex.title)}</h3>`;
+        (ex.items || []).forEach(it => {
+          sec.innerHTML += `<details class="acc"><summary>${formatRich(it.q)}</summary><div class="acc-body"><div>✅ <strong>پاسخ:</strong> ${formatRich(it.a)}</div>${it.clue ? `<div style="color:var(--muted); margin-top:4px;">🔍 <strong>سرنخ:</strong> ${formatRich(it.clue)}</div>` : ""}</div></details>`;
+        });
+      });
+      sec.querySelector("#exO").onclick = () => sec.querySelectorAll("details.acc").forEach(d => d.open = true);
+      sec.querySelector("#exC").onclick = () => sec.querySelectorAll("details.acc").forEach(d => d.open = false);
+      root.appendChild(sec);
+    }
+
+    // ۶. تله‌ها
+    if ((item.traps || []).length) {
+      const sec = document.createElement("section");
+      sec.className = "card reader-text"; sec.id = "sec-traps";
+      sec.innerHTML = `<h2 style="margin:0 0 10px; font-size:1.1rem;">⚠️ تله‌های امتحانی و نکات ترکیبی</h2>`;
+      item.traps.forEach(t => {
+        sec.innerHTML += `<div class="box-amber">${t.isReview ? `<span class="badge b-purple" style="margin-left:5px;">مرور ۳۰٪</span>` : ""}<strong>${formatRich(t.title)}</strong><div style="margin-top:3px;">${formatRich(t.text)}</div></div>`;
+      });
+      root.appendChild(sec);
+    }
+
+    // ۷. آزمونک (با قابلیت تصادفی‌سازی و تکرار فقط غلط‌ها!)
+    if ((item.quiz || []).length) root.appendChild(buildQuizBlock(item, false, !!opts.shuffleQuiz));
+
+    // ۸. گزارش چت
+    root.appendChild(buildLangReportBlock(item));
+  }
+
+  function buildReadingsBlock(item) {
+    const sec = document.createElement("section");
+    sec.className = "card reader-text"; sec.id = "sec-readings";
+    sec.innerHTML = `<h2 style="margin:0 0 10px; font-size:1.1rem;">🟣 تحلیل ریدینگ و پلیر صوتی</h2>`;
+    item.readings.forEach(r => {
+      const rt = document.createElement("h3"); rt.className = "en-block"; rt.style.color = "var(--primary)"; rt.textContent = "📖 " + r.title;
+      sec.appendChild(rt);
+      (r.paragraphs || []).forEach(p => {
+        const box = document.createElement("div"); box.className = "box";
+        box.innerHTML = `
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px;"><span class="badge b-purple">${esc(p.label || "Paragraph")}</span>${p.heading ? `<span class="en">${esc(p.heading)}</span>` : ""}</div>
+          ${p.topic ? `<div style="margin-top:5px;"><strong>🎯 Topic:</strong> ${formatRich(p.topic)}</div>` : ""}
+          ${p.mainIdea ? `<div><strong>⭐ Main Idea:</strong> ${formatRich(p.mainIdea)}</div>` : ""}
+          ${p.clues ? `<div class="box-amber" style="margin-top:6px;">🔍 ${formatRich(p.clues)}</div>` : ""}`;
+        if (p.enSummary) {
+          const ab = document.createElement("div"); ab.className = "btn-row"; ab.style.margin = "8px 0";
+          const p1 = document.createElement("button"); p1.className = "btn btn-primary btn-sm"; p1.textContent = "▶️ پخش (1x)"; p1.dataset.speak = p.enSummary; p1.dataset.rate = "1";
+          const p2 = document.createElement("button"); p2.className = "btn btn-sm"; p2.textContent = "🐢 آهسته (0.75x)"; p2.dataset.speak = p.enSummary; p2.dataset.rate = "0.75";
+          const st = document.createElement("button"); st.className = "btn btn-sm"; st.textContent = "⏹️ توقف"; st.onclick = stopSpeech;
+          ab.appendChild(p1); ab.appendChild(p2); ab.appendChild(st); box.appendChild(ab);
+          const ed = document.createElement("div"); ed.className = "en-block"; ed.style.background = "var(--card)"; ed.style.padding = "9px 11px"; ed.style.borderRadius = "9px"; ed.style.border = "1px solid var(--border)"; ed.textContent = p.enSummary;
+          box.appendChild(ed);
+        }
+        if (p.faTrans) {
+          const fd = document.createElement("div"); fd.style.marginTop = "8px"; fd.innerHTML = "<strong>ترجمه فارسی:</strong> " + formatRich(p.faTrans);
+          box.appendChild(fd);
+        }
+        sec.appendChild(box);
+      });
+    });
+    return sec;
+  }
+
+  function shuffleQuiz(list) {
+    const copy = list.map(q => {
+      const pairs = (q.opts || []).map((o, i) => ({ o, ok: i === q.ans }));
+      for (let i = pairs.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pairs[i], pairs[j]] = [pairs[j], pairs[i]]; }
+      return Object.assign({}, q, { opts: pairs.map(x => x.o), ans: pairs.findIndex(x => x.ok) });
+    });
+    for (let i = copy.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [copy[i], copy[j]] = [copy[j], copy[i]]; }
+    return copy;
+  }
+
+  function buildQuizBlock(item, isExamMode, startShuffled) {
+    const sec = document.createElement("section");
+    sec.className = "card reader-text"; sec.id = "sec-quiz";
+    let activeList = startShuffled ? shuffleQuiz(item.quiz || []) : (item.quiz || []).slice();
+
+    function renderQList(onlyWrong) {
+      if (onlyWrong) {
+        const p = getProg(item.id);
+        const wrongQs = new Set(Object.keys(p.wrong || {}));
+        const filtered = (item.quiz || []).filter(q => wrongQs.has(q.q));
+        if (!filtered.length) { showToast("🎉 عالی! هیچ سؤال غلطی برای تکرار ثبت نشده!"); return; }
+        activeList = shuffleQuiz(filtered);
+      }
+      sec.innerHTML = "";
+      let answered = 0, correct = 0;
+
+      const top = document.createElement("div");
+      top.style.display = "flex"; top.style.flexWrap = "wrap"; top.style.justifyContent = "space-between"; top.style.alignItems = "center"; top.style.gap = "8px"; top.style.marginBottom = "12px";
+      top.innerHTML = `<h2 style="margin:0; font-size:1.1rem;">🎯 ${isExamMode ? "سؤالات آزمون" : "آزمونک تعاملی"} (${toFa(activeList.length)} سؤال)</h2><span id="qScore" class="badge b-blue">آماده پاسخ</span>`;
+      sec.appendChild(top);
+
+      if (!isExamMode) {
+        const tools = document.createElement("div"); tools.className = "btn-row"; tools.style.marginBottom = "12px";
+        const bShuf = document.createElement("button"); bShuf.className = "btn btn-sm"; bShuf.textContent = "🔀 آزمون مجدد (ترتیب تصادفی)";
+        bShuf.onclick = () => { activeList = shuffleQuiz(item.quiz || []); renderQList(false); showToast("ترتیب سؤالات و گزینه‌ها تصادفی شد!"); };
+        const bWrg = document.createElement("button"); bWrg.className = "btn btn-sm"; bWrg.textContent = "🎯 فقط غلط‌های قبلی";
+        bWrg.onclick = () => renderQList(true);
+        tools.appendChild(bShuf); tools.appendChild(bWrg);
+        sec.appendChild(tools);
+      }
+
+      activeList.forEach((q, idx) => {
+        const card = document.createElement("div"); card.className = "box";
+        card.innerHTML = `<div style="display:flex; justify-content:space-between; margin-bottom:5px;"><strong>سؤال ${toFa(idx + 1)}</strong>${q.isReview ? `<span class="badge b-purple">مرور قبلی</span>` : `<span class="badge b-green">جدید</span>`}</div><div class="en-block" style="font-weight:700; margin-bottom:8px;">${esc(q.q)}</div>`;
+        const ow = document.createElement("div");
+        const exp = document.createElement("div"); exp.className = "box-green hidden"; exp.style.marginTop = "8px";
+        exp.innerHTML = "💡 <strong>توضیح:</strong> " + formatRich(q.exp || "");
+        let locked = false;
+
+        (q.opts || []).forEach((opt, oi) => {
+          const b = document.createElement("button"); b.className = "q-opt";
+          b.textContent = String.fromCharCode(65 + oi) + ") " + opt;
+          b.onclick = () => {
+            if (isExamMode) {
+              if (examSubmitted) return;
+              examAnswers[idx] = oi;
+              ow.querySelectorAll(".q-opt").forEach(x => x.classList.remove("selected"));
+              b.classList.add("selected"); return;
+            }
+            if (locked) return; locked = true; answered++;
+            const p = getProg(item.id);
+            if (oi === q.ans) {
+              correct++; b.classList.add("correct"); delete p.wrong[q.q];
+            } else {
+              b.classList.add("wrong");
+              if (ow.children[q.ans]) ow.children[q.ans].classList.add("correct");
+              p.wrong[q.q] = q.q + " [جواب درست: " + (q.opts[q.ans] || "") + "]";
+            }
+            saveProg(item.id, p);
+            exp.classList.remove("hidden");
+            const sc20 = ((correct / activeList.length) * 20).toFixed(1);
+            sec.querySelector("#qScore").textContent = `${toFa(correct)}/${toFa(activeList.length)} (نمره ${toFa(sc20)} از ۲۰)`;
+            const ra = document.getElementById("repArea"); if (ra) ra.value = makeLangReport(item);
+          };
+          ow.appendChild(b);
+        });
+        card.appendChild(ow); card.appendChild(exp); sec.appendChild(card);
+      });
+
+      if (isExamMode) {
+        const fb = document.createElement("button"); fb.className = "btn btn-primary"; fb.style.width = "100%"; fb.style.justifyContent = "center"; fb.style.padding = "12px";
+        fb.textContent = "🏁 پایان آزمون و تصحیح کامل";
+        fb.onclick = () => {
+          if (examSubmitted) return; examSubmitted = true; clearInterval(examTimerId);
+          let ok = 0; const p = getProg(item.id); p.wrong = {};
+          const cards = sec.querySelectorAll(".box");
+          activeList.forEach((q, idx) => {
+            const ops = cards[idx].querySelectorAll(".q-opt");
+            const ex = cards[idx].querySelector(".box-green");
+            if (ops[q.ans]) ops[q.ans].classList.add("correct");
+            if (examAnswers[idx] === q.ans) ok++;
+            else {
+              if (examAnswers[idx] != null && ops[examAnswers[idx]]) ops[examAnswers[idx]].classList.add("wrong");
+              p.wrong[q.q] = q.q + " [درست: " + (q.opts[q.ans] || "") + "]";
+            }
+            ex.classList.remove("hidden");
+          });
+          saveProg(item.id, p);
+          const sc20 = activeList.length ? ((ok / activeList.length) * 20).toFixed(1) : 0;
+          sec.querySelector("#qScore").textContent = `نمره نهایی: ${toFa(sc20)} از ۲۰ (${toFa(ok)} از ${toFa(activeList.length)})`;
+          fb.disabled = true; fb.textContent = `✅ تصحیح شد — نمره شما: ${toFa(sc20)} از ۲۰`;
+          const ra = document.getElementById("repArea"); if (ra) ra.value = makeLangReport(item);
+        };
+        sec.appendChild(fb);
+      }
+    }
+    renderQList(false);
+    return sec;
+  }
+
+  function makeLangReport(item) {
+    const p = getProg(item.id);
+    const v = item.vocab || [];
+    const hard = v.filter(x => p.hard[x.w] || !p.known[x.w]).map(x => x.w);
+    const known = v.filter(x => p.known[x.w]).map(x => x.w);
+    const wr = Object.values(p.wrong || {});
+    const lines = ["=== گزارش عملکرد از Ketabkhan Pro ===", "منبع: " + item.book + " — " + item.unit];
+    if (item.mode === "review") {
+      lines.push("لغات تسلط‌یافته (حذف از نقاط ضعف): " + (known.length ? known.join(", ") : "ندارد"));
+      lines.push("لغات هنوز سخت: " + (hard.length ? hard.join(", ") : "ندارد"));
+    } else if (v.length) {
+      lines.push("تسلط لغات: " + known.length + " از " + v.length);
+      lines.push("لغات سخت / تیک‌نخورده: " + (hard.length ? hard.slice(0, 35).join(", ") : "همه را بلدم!"));
+    }
+    if (wr.length) { lines.push("غلط‌های آزمونک:"); wr.forEach((w, i) => lines.push((i + 1) + ") " + w)); }
+    lines.push("====================================");
+    return lines.join("\n");
+  }
+
+  function buildLangReportBlock(item) {
+    const sec = document.createElement("section");
+    sec.className = "card no-print"; sec.id = "sec-report";
+    sec.innerHTML = `<h3 style="margin:0 0 6px;">📋 همگام‌سازی نقاط ضعف با AI Studio</h3><div style="font-size:0.84rem; color:var(--muted);">بعد از اتمام مطالعه یا آزمونک، کپی کن و در AI Studio بفرست تا STATE BLOCK آپدیت شود.</div><div class="btn-row" style="margin-top:8px;"><button class="btn btn-primary btn-sm" id="btnCpRep">📋 کپی گزارش نقاط ضعف</button></div><textarea id="repArea" class="field" style="margin-top:8px;" readonly></textarea>`;
+    const ta = sec.querySelector("#repArea");
+    ta.value = makeLangReport(item);
+    sec.querySelector("#btnCpRep").onclick = () => copyTextReliable(makeLangReport(item), ta);
+    return sec;
+  }
+
+  /* ===== حالت آزمون جامع زمان‌دار ===== */
+  function renderExamReader(root, item) {
+    const mins = item.examMinutes || 30;
+    examSecLeft = mins * 60;
+    const bar = document.createElement("div"); bar.className = "reader-toolbar";
+    bar.innerHTML = `<div class="btn-row"><button class="btn btn-sm" id="bBackE">▶ بازگشت</button><strong>⏱️ زمان: <span id="tDisp">${mins}:00</span></strong></div><div class="btn-row"><button class="btn btn-primary btn-sm" id="tGo">▶️ شروع تایمر</button><button class="btn btn-sm" id="tSt">⏸️ توقف</button></div>`;
+    root.appendChild(bar);
+    bar.querySelector("#bBackE").onclick = () => switchTab("english");
+    bar.querySelector("#tGo").onclick = () => {
+      clearInterval(examTimerId);
+      examTimerId = setInterval(() => {
+        if (examSecLeft > 0) {
+          examSecLeft--;
+          const m = Math.floor(examSecLeft / 60), s = examSecLeft % 60;
+          bar.querySelector("#tDisp").textContent = String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+        } else { clearInterval(examTimerId); showToast("⏰ وقت آزمون تمام شد!"); }
+      }, 1000);
+    };
+    bar.querySelector("#tSt").onclick = () => clearInterval(examTimerId);
+
+    const h = document.createElement("div"); h.className = "today-hero";
+    h.innerHTML = `<span class="badge b-amber">📝 آزمون جامع زمان‌دار</span><h1 style="margin:6px 0 0; font-size:1.2rem;">${esc(item.unit)}</h1>`;
+    root.appendChild(h);
+    if ((item.readings || []).length) root.appendChild(buildReadingsBlock(item));
+    if ((item.quiz || []).length) root.appendChild(buildQuizBlock(item, true, false));
+    root.appendChild(buildLangReportBlock(item));
+  }
+
+  /* ===== حالت فلش‌کارت مرور (هوشمند خودکار + JSON مرور) ===== */
+  function renderReviewReader(root, item) {
+    const bar = document.createElement("div"); bar.className = "reader-toolbar";
+    bar.innerHTML = `<button class="btn btn-sm" id="bBackR">▶ بازگشت به برنامه امروز</button><span class="badge b-purple">${esc(item.unit)}</span>`;
+    root.appendChild(bar);
+    bar.querySelector("#bBackR").onclick = () => switchTab("today");
+
+    const vocab = item.vocab || [];
+    let idx = 0, flipped = false;
+    if (vocab.length) {
+      const sec = document.createElement("section"); sec.className = "card";
+      sec.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center;"><h2 style="margin:0; font-size:1.08rem;">🃏 فلش‌کارت صوتی لغات سخت</h2><span id="fcCnt" class="badge b-purple"></span></div><div id="fcCard" class="fc-box"></div><div class="btn-row" style="justify-content:center; margin-top:12px;"><button class="btn" id="fcP">◀ قبلی</button><button class="btn btn-primary" id="fcOk">✅ یاد گرفتم!</button><button class="btn" id="fcH">🔁 هنوز سخته</button><button class="btn" id="fcN">بعدی ▶</button></div>`;
+      root.appendChild(sec);
+      function drawFC() {
+        const v = vocab[idx];
+        sec.querySelector("#fcCnt").textContent = `کارت ${toFa(idx + 1)} از ${toFa(vocab.length)}`;
+        const box = sec.querySelector("#fcCard"); box.innerHTML = "";
+        if (!flipped) {
+          const w = document.createElement("div"); w.className = "en"; w.style.fontSize = "1.75rem"; w.style.fontWeight = "800"; w.style.color = "var(--primary)"; w.textContent = v.w;
+          box.appendChild(w);
+          if (v._srcUnit) {
+            const uBadge = document.createElement("span");
+            uBadge.className = "badge b-blue";
+            uBadge.textContent = v._srcUnit;
+            box.appendChild(uBadge);
+          }
+          const row = document.createElement("div"); row.className = "btn-row";
+          const sp = document.createElement("button"); sp.className = "btn btn-sm"; sp.textContent = "🔊 پخش تلفظ";
+          sp.onclick = e => { e.stopPropagation(); speakText(v.w, 0.95); };
+          const tr = document.createElement("a"); tr.className = "btn btn-sm"; tr.textContent = "🌐 ترجمه"; tr.target = "_blank"; tr.rel = "noopener"; tr.href = gTrans(v.w); tr.onclick = e => e.stopPropagation();
+          row.appendChild(sp); row.appendChild(tr); box.appendChild(row);
+          const hint = document.createElement("div");
+          hint.style.fontSize = "0.8rem"; hint.style.color = "var(--muted)";
+          hint.textContent = "برای دیدن معنی کلیک کن 👇";
+          box.appendChild(hint);
+        } else {
+          box.innerHTML = `<div style="font-size:1.25rem; font-weight:800;">${formatRich(v.fa)}</div>${v.pr ? `<div style="color:var(--muted);">${formatRich(v.pr)}</div>` : ""}${v.ex ? `<div class="en-block" style="background:var(--card); padding:8px 12px; border-radius:9px;">${esc(v.ex)}</div>` : ""}${v.exFa ? `<div style="font-size:0.85rem; color:var(--muted);">${formatRich(v.exFa)}</div>` : ""}`;
+        }
+      }
+      sec.querySelector("#fcCard").onclick = () => { flipped = !flipped; drawFC(); };
+      sec.querySelector("#fcP").onclick = () => { idx = (idx - 1 + vocab.length) % vocab.length; flipped = false; drawFC(); };
+      sec.querySelector("#fcN").onclick = () => { idx = (idx + 1) % vocab.length; flipped = false; drawFC(); };
+      sec.querySelector("#fcOk").onclick = () => {
+        const v = vocab[idx];
+        const targetId = v._srcId || item.id;
+        const p = getProg(targetId); p.known[v.w] = true; delete p.hard[v.w]; saveProg(targetId, p);
+        const pSelf = getProg(item.id); pSelf.known[v.w] = true; delete pSelf.hard[v.w]; saveProg(item.id, pSelf);
+        idx = (idx + 1) % vocab.length; flipped = false; drawFC();
+        showToast("✅ عالی! این لغت در فصل اصلی هم تیک «بلدم» خورد!");
+      };
+      sec.querySelector("#fcH").onclick = () => {
+        const v = vocab[idx];
+        const targetId = v._srcId || item.id;
+        const p = getProg(targetId); p.hard[v.w] = true; p.known[v.w] = false; saveProg(targetId, p);
+        idx = (idx + 1) % vocab.length; flipped = false; drawFC();
+      };
+      drawFC();
+    }
+    if ((item.quiz || []).length) root.appendChild(buildQuizBlock(item, false, true));
+    root.appendChild(buildLangReportBlock(item));
+  }
+
+  /* ===== دانلود فایل JSON تمیز برای فصل فعلی (پشتیبان در صورت نبود دسترسی به فایل‌ها) ===== */
+  function exportChapterJson() {
+    if (!currentItem) return;
+    const blob = new Blob([JSON.stringify(currentItem, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = (currentItem.id || "chapter").replace(/[^a-zA-Z0-9_-]/g, "_") + ".json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showToast("⬇️ فایل JSON این فصل دانلود شد!");
+  }
+
+  /* ===== دانلود HTML مستقل برای فصل فعلی (با تزریق inline فایل‌های CSS و JS) ===== */
+  function isLocalAssetUrl(rawUrl) {
+    if (!rawUrl) return false;
+    return !/^(?:https?:|data:|blob:|\/\/)/i.test(rawUrl.trim());
+  }
+
+  async function fetchAssetText(url) {
+    const res = await fetch(url, { cache: "no-cache" });
+    if (!res.ok) throw new Error("Failed to load " + url + " (" + res.status + ")");
+    return await res.text();
+  }
+
+  async function exportStandaloneHtml() {
+    if (!currentItem) return;
+    try {
+      const clone = document.documentElement.cloneNode(true);
+      const r = clone.querySelector("#appRoot"); if (r) r.innerHTML = "";
+      const rp = clone.querySelector("#readProgress"); if (rp) rp.style.width = "0%";
+      clone.querySelectorAll(".modal-backdrop").forEach(m => m.classList.remove("open"));
+      const dr = clone.querySelector("#aiDrawer"); if (dr) dr.classList.remove("open");
+      const toastEl = clone.querySelector("#toast");
+      if (toastEl) { toastEl.classList.remove("show"); toastEl.textContent = ""; }
+      const keyEl = clone.querySelector("#inpApiKey");
+      if (keyEl) keyEl.removeAttribute("value");
+
+      // تزریق inline استایل‌های محلی (style.css)
+      const localLinks = Array.from(clone.querySelectorAll('link[rel="stylesheet"][href]'))
+        .filter(l => isLocalAssetUrl(l.getAttribute("href")));
+      for (const linkEl of localLinks) {
+        const href = linkEl.getAttribute("href");
+        const cssText = await fetchAssetText(href);
+        const styleEl = document.createElement("style");
+        styleEl.setAttribute("data-inline-asset", href);
+        styleEl.textContent = cssText.replace(/<\/style/gi, "<\\/style");
+        linkEl.replaceWith(styleEl);
+      }
+
+      // تزریق inline اسکریپت‌های محلی (schedule.js, ai.js, app.js)
+      const localScripts = Array.from(clone.querySelectorAll("script[src]"))
+        .filter(s => isLocalAssetUrl(s.getAttribute("src")));
+      for (const scriptEl of localScripts) {
+        const src = scriptEl.getAttribute("src");
+        const jsText = await fetchAssetText(src);
+        const inlineScript = document.createElement("script");
+        inlineScript.setAttribute("data-inline-asset", src);
+        inlineScript.textContent = jsText.replace(/<\/script/gi, "<\\/script");
+        scriptEl.replaceWith(inlineScript);
+      }
+
+      const emb = clone.querySelector("#embedded-item");
+      if (emb) emb.textContent = JSON.stringify(currentItem).replace(/<\/script/gi, "<\\/script");
+
+      const blob = new Blob(["<!DOCTYPE html>\n" + clone.outerHTML], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = (currentItem.id || "chapter").replace(/[^a-zA-Z0-9_-]/g, "_") + ".html";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      showToast("⬇️ فایل HTML مستقل (همراه با CSS و JS داخلی) دانلود شد!");
+    } catch (err) {
+      // در حالت باز کردن مستقیم file:// که مرورگر fetch محلی را می‌بندد، خروجی JSON تمیز بده
+      exportChapterJson();
+    }
+  }
+
+  /* ===== مودال افزودن JSON ===== */
+  function openAddModal() {
+    document.getElementById("addModal").classList.add("open");
+    document.getElementById("jsonPaste").focus();
+  }
+
+  /* ===== راه‌اندازی اولیه ===== */
+  document.addEventListener("DOMContentLoaded", () => {
+    library = safeGet(LIB_KEY, []);
+    checkedMap = safeGet(CHK_KEY, {});
+    omittedSet = new Set(safeGet(OMIT_KEY, []));
+    startCfg = safeGet(START_KEY, { month: 9, day: 11 });
+    currentTodayDay = computeFirstPendingDay();
+
+    applyTheme(safeGet(THEME_KEY, "light"));
+    applyFont(safeGet(FONT_KEY, 16));
+
+    if (KP.ai && typeof KP.ai.init === "function") {
+      KP.ai.init({
+        getCurrentItem: () => currentItem,
+        safeGet,
+        safeSet,
+        esc,
+        formatRich,
+        showToast,
+        copyTextReliable,
+        toFa
+      });
+    }
+
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+    }
+
+    // نوار پیشرفت اسکرول مطالعه
+    window.addEventListener("scroll", () => {
+      const bar = document.getElementById("readProgress");
+      if (!bar) return;
+      if (!currentItem) { bar.style.width = "0%"; return; }
+      const h = document.documentElement.scrollHeight - window.innerHeight;
+      bar.style.width = (h > 0 ? Math.min(100, Math.round((window.scrollY / h) * 100)) : 0) + "%";
+    });
+
+    // باز کردن خودکار آکاردئون‌ها هنگام چاپ
+    let prevAccState = [];
+    window.addEventListener("beforeprint", () => {
+      prevAccState = Array.from(document.querySelectorAll("details.acc")).map(d => { const o = d.open; d.open = true; return { d, o }; });
+    });
+    window.addEventListener("afterprint", () => {
+      prevAccState.forEach(x => { x.d.open = x.o; });
+    });
+
+    // رویدادهای هدر
+    document.getElementById("goHomeBrand").onclick = () => switchTab("today");
+    document.querySelectorAll(".tab-btn").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+    document.getElementById("btnOpenAdd").onclick = openAddModal;
+    document.getElementById("btnCloseAdd").onclick = () => document.getElementById("addModal").classList.remove("open");
+    document.getElementById("btnClearPaste").onclick = () => { document.getElementById("jsonPaste").value = ""; };
+    document.getElementById("btnTheme").onclick = () => {
+      const next = themeList[(themeList.indexOf(currentTheme) + 1) % themeList.length];
+      applyTheme(next);
+    };
+
+    document.getElementById("btnSavePaste").onclick = () => {
+      try {
+        const obj = parseJsonInput(document.getElementById("jsonPaste").value);
+        document.getElementById("addModal").classList.remove("open");
+        document.getElementById("jsonPaste").value = "";
+        saveIncomingItem(obj);
+      } catch (e) { alert("خطا در خواندن JSON! مطمئن شو کل کد JSON را کامل کپی کرده‌ای.\n\n" + e.message); }
+    };
+    document.getElementById("inpJsonFile").onchange = ev => {
+      const f = ev.target.files[0]; if (!f) return;
+      const r = new FileReader(); r.onload = () => { document.getElementById("jsonPaste").value = r.result; };
+      r.readAsText(f, "UTF-8"); ev.target.value = "";
+    };
+
+    // پشتیبان‌گیری و بازیابی یکپارچه (همه کتاب‌ها + زبان + برنامه ۲۱ روزه!)
+    document.getElementById("btnBackupAll").onclick = () => {
+      const progAll = {};
+      library.forEach(l => { progAll[l.id] = getProg(l.id); });
+      const pack = {
+        version: "Ketabkhan_Pro_v1",
+        library, progress: progAll,
+        checked: checkedMap, omitted: Array.from(omittedSet), start: startCfg,
+        date: new Date().toISOString()
+      };
+      const blob = new Blob([JSON.stringify(pack, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "Ketabkhan_Backup.json"; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      showToast("💾 پشتیبان یکپارچه دانلود شد! (برای گوشی در تلگرام بفرست)");
+    };
+    document.getElementById("inpRestoreAll").onchange = ev => {
+      const f = ev.target.files[0]; if (!f) return;
+      const r = new FileReader();
+      r.onload = () => {
+        try {
+          const p = JSON.parse(r.result);
+          if (Array.isArray(p.library)) { library = p.library; safeSet(LIB_KEY, library); }
+          if (p.progress) Object.keys(p.progress).forEach(id => saveProg(id, p.progress[id]));
+          if (p.checked) { checkedMap = p.checked; safeSet(CHK_KEY, checkedMap); }
+          if (Array.isArray(p.omitted)) { omittedSet = new Set(p.omitted); safeSet(OMIT_KEY, Array.from(omittedSet)); }
+          if (p.start) { startCfg = p.start; safeSet(START_KEY, startCfg); }
+          currentTodayDay = computeFirstPendingDay();
+          switchTab(activeTab);
+          showToast("✅ کل اطلاعات، فصل‌ها و تیک‌ها با موفقیت بازیابی شد!");
+        } catch (e) { alert("فایل پشتیبان معتبر نیست: " + e.message); }
+      };
+      r.readAsText(f, "UTF-8"); ev.target.value = "";
+    };
+
+    // کلیک‌های عمومی (صدا + باز کردن / حذف از قفسه‌ها)
+    document.addEventListener("click", e => {
+      const sp = e.target.closest("[data-speak]");
+      if (sp) { speakText(sp.dataset.speak, parseFloat(sp.dataset.rate || "1")); return; }
+      const op = e.target.closest("[data-open]");
+      if (op) {
+        const [id, mode] = op.dataset.open.split("|");
+        const found = library.find(x => x.id === id && x.mode === mode);
+        if (found) openItem(found); return;
+      }
+      const dl = e.target.closest("[data-del]");
+      if (dl) {
+        if (confirm("مطمئنی این فصل از کتابخانه حذف شود؟")) {
+          const [id, mode] = dl.dataset.del.split("|");
+          library = library.filter(x => !(x.id === id && x.mode === mode));
+          safeSet(LIB_KEY, library); switchTab(activeTab);
+        }
+      }
+    });
+
+    // بررسی درس تعبیه‌شده (در حالت فایل دانلودی مستقل)
+    const emb = document.getElementById("embedded-item");
+    if (emb && emb.textContent.trim()) {
+      try { openItem(JSON.parse(emb.textContent.trim())); return; } catch (e) {}
+    }
+    switchTab("today");
+  });
+})(window);
