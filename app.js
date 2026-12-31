@@ -11,6 +11,8 @@
   const START_KEY = "zaban30_start_v2";
   const THEME_KEY = "kp_theme_v1";
   const FONT_KEY = "kp_font_v1";
+  const PREFS_KEY = "kp_reader_prefs_v1";
+  const LAST_KEY = "kp_last_opened_v1";
 
   let library = [];
   let checkedMap = {};
@@ -18,15 +20,31 @@
   let startCfg = { month: 9, day: 11 }; // پیش‌فرض: ۱۱ دی
   let activeTab = "today";
   let engSubTab = "all";
+  let engSearchQuery = "";
+  let bookSearchQuery = "";
+  let bookOnlyBookmarked = false;
   let selectedBookTitle = null;
   let currentItem = null;
   let currentTodayDay = 1;
   const themeList = ["light", "sepia", "dark"];
   let currentTheme = "light";
   let readerFont = 16;
+  let readerPrefs = { lineHeight: 1.95, width: "normal" };
+  let focusMode = false;
 
   let speechQueue = [], isSpeaking = false;
   let examTimerId = null, examSecLeft = 0, examSubmitted = false, examAnswers = {};
+
+  // تایمر تمرکز مطالعه (پومودورو ۲۵ دقیقه‌ای)
+  let studyTimerId = null, studySecLeft = 25 * 60, studyRunning = false;
+
+  // وضعیت قلم هایلایتر
+  let pendingSelection = null; // { text, sectionId, range }
+  let activeHlEdit = null; // { itemId, hlId }
+  let notebookScopeItemId = null;
+  let notebookColorFilter = "all";
+  let flashcardKeyHandler = null;
+  let scrollSaveTm = null;
 
   function safeGet(k, fb) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fb; } catch (e) { return fb; } }
   function safeSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
@@ -58,7 +76,7 @@
     if (KP.ai && typeof KP.ai.updateContext === "function") KP.ai.updateContext();
   }
 
-  /* ===== تم و فونت ===== */
+  /* ===== تم، فونت، فاصله خطوط، عرض صفحه و حالت تمرکز ===== */
   function applyTheme(t) {
     currentTheme = t;
     document.body.classList.remove("theme-sepia", "theme-dark");
@@ -66,12 +84,24 @@
     if (t === "dark") document.body.classList.add("theme-dark");
     safeSet(THEME_KEY, t);
     const lbl = t === "sepia" ? "📜 کرم" : t === "dark" ? "🌙 شب" : "☀️ روشن";
-    document.getElementById("btnTheme").textContent = lbl;
+    const btn = document.getElementById("btnTheme");
+    if (btn) btn.textContent = lbl;
   }
   function applyFont(px) {
-    readerFont = Math.max(13, Math.min(23, px));
+    readerFont = Math.max(13, Math.min(24, px));
     document.documentElement.style.setProperty("--reader-size", readerFont + "px");
     safeSet(FONT_KEY, readerFont);
+  }
+  function applyReaderPrefs(prefs) {
+    readerPrefs = Object.assign({ lineHeight: 1.95, width: "normal" }, prefs || {});
+    document.documentElement.style.setProperty("--reader-line", String(readerPrefs.lineHeight));
+    document.body.classList.remove("reader-width-narrow", "reader-width-normal", "reader-width-wide");
+    document.body.classList.add("reader-width-" + readerPrefs.width);
+    safeSet(PREFS_KEY, readerPrefs);
+  }
+  function setFocusMode(on) {
+    focusMode = !!on;
+    document.body.classList.toggle("focus-mode", focusMode);
   }
 
   /* ===== سیستم صوتی ضدباگ ===== */
@@ -106,10 +136,471 @@
   }
   function gTrans(w) { return "https://translate.google.com/?sl=en&tl=fa&text=" + encodeURIComponent(w) + "&op=translate"; }
 
-  /* ===== پیشرفت و پیدا کردن درس از روی کد برنامه ===== */
-  function getProg(id) { return safeGet("zv_prog_" + id, { known: {}, hard: {}, wrong: {}, notes: {} }); }
+  /* ===== پیشرفت، نشانک‌ها، هایلایت‌ها و آمار ===== */
+  function getProg(id) {
+    const p = safeGet("zv_prog_" + id, null) || {};
+    if (!p.known) p.known = {};
+    if (!p.hard) p.hard = {};
+    if (!p.wrong) p.wrong = {};
+    if (!p.notes) p.notes = {};
+    if (!Array.isArray(p.highlights)) p.highlights = [];
+    return p;
+  }
   function saveProg(id, p) { safeSet("zv_prog_" + id, p); }
 
+  function estimateReadMinutes(item) {
+    const chunks = [];
+    (item.sections || []).forEach(s => {
+      if (s.summary) chunks.push(s.summary);
+      if (s.fullText) chunks.push(s.fullText);
+      if (s.confirm) chunks.push(s.confirm);
+      if (s.critique) chunks.push(s.critique);
+      if (s.complement) chunks.push(s.complement);
+    });
+    const words = chunks.join(" ").trim().split(/\s+/).filter(Boolean).length;
+    return Math.max(1, Math.round(words / 180));
+  }
+
+  function countAllHighlights() {
+    let total = 0;
+    library.forEach(item => {
+      const p = getProg(item.id);
+      total += (p.highlights || []).length;
+      if (p.unitNote && p.unitNote.trim()) total += 1;
+    });
+    return total;
+  }
+
+  /* ===== قلم هایلایتر (انتخاب متن + ذخیره + بازسازی روی DOM + پاپ‌اور یادداشت) ===== */
+  function hideHlToolbar() {
+    const tb = document.getElementById("hlToolbar");
+    if (tb) tb.classList.remove("open");
+    pendingSelection = null;
+  }
+
+  function hideHlPopover() {
+    const pop = document.getElementById("hlPopover");
+    if (pop) pop.classList.remove("open");
+    activeHlEdit = null;
+  }
+
+  function updateReaderHlBadge() {
+    const b = document.getElementById("btnChapterHighlights");
+    if (!b || !currentItem) return;
+    const p = getProg(currentItem.id);
+    const n = (p.highlights || []).length;
+    b.textContent = n ? `🖍️ نکات (${toFa(n)})` : "🖍️ نکات";
+  }
+
+  function wrapSnippetInContainer(container, hl) {
+    if (!container || !hl || !hl.text) return false;
+    const needle = hl.text.trim();
+    if (needle.length < 2) return false;
+
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (parent.closest("mark.hl, button, input, textarea, select, script, style, .no-print")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+
+    let node;
+    while ((node = walker.nextNode())) {
+      const idx = node.nodeValue.indexOf(needle);
+      if (idx !== -1) {
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + needle.length);
+        const mark = document.createElement("mark");
+        mark.className = "hl hl-" + (hl.color || "yellow");
+        mark.dataset.hlId = hl.id;
+        if (hl.note && hl.note.trim()) mark.dataset.hasNote = "1";
+        mark.title = hl.note && hl.note.trim() ? "📝 " + hl.note : "برای یادداشت یا حذف کلیک کن";
+        try {
+          range.surroundContents(mark);
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  function applySavedHighlights(root, item) {
+    if (!root || !item) return;
+    const p = getProg(item.id);
+    (p.highlights || []).forEach(hl => {
+      const target = (hl.sectionId && root.querySelector("#" + CSS.escape(hl.sectionId))) || root;
+      if (!wrapSnippetInContainer(target, hl) && target !== root) {
+        wrapSnippetInContainer(root, hl);
+      }
+    });
+    updateReaderHlBadge();
+  }
+
+  function createHighlightFromPending(color, openNoteAfter) {
+    if (!currentItem || !pendingSelection || !pendingSelection.text) return;
+    const text = pendingSelection.text.trim();
+    if (text.length < 2) return;
+
+    const p = getProg(currentItem.id);
+    const hl = {
+      id: "hl_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
+      text: text.slice(0, 420),
+      color: color || "yellow",
+      note: "",
+      sectionId: pendingSelection.sectionId || "",
+      createdAt: Date.now()
+    };
+    p.highlights.push(hl);
+    saveProg(currentItem.id, p);
+
+    const root = document.getElementById("appRoot");
+    const target = (hl.sectionId && root && root.querySelector("#" + CSS.escape(hl.sectionId))) || root;
+    const wrapped = wrapSnippetInContainer(target, hl) || (target !== root && wrapSnippetInContainer(root, hl));
+
+    const sel = window.getSelection();
+    if (sel) { try { sel.removeAllRanges(); } catch (e) {} }
+    hideHlToolbar();
+    updateReaderHlBadge();
+
+    if (openNoteAfter) {
+      const markEl = root && root.querySelector(`mark[data-hl-id="${hl.id}"]`);
+      openHlPopover(currentItem.id, hl.id, markEl);
+    } else {
+      showToast(wrapped ? "🖍️ هایلایت ذخیره شد! (برای افزودن یادداشت رویش کلیک کن)" : "🖍️ در دفترچه نکات این فصل ذخیره شد!");
+    }
+  }
+
+  function openHlPopover(itemId, hlId, anchorEl) {
+    const p = getProg(itemId);
+    const hl = (p.highlights || []).find(x => x.id === hlId);
+    if (!hl) return;
+    activeHlEdit = { itemId, hlId };
+
+    const pop = document.getElementById("hlPopover");
+    const quoteEl = document.getElementById("hlPopQuote");
+    const noteEl = document.getElementById("hlPopNote");
+    if (!pop || !quoteEl || !noteEl) return;
+
+    quoteEl.textContent = "«" + hl.text + "»";
+    noteEl.value = hl.note || "";
+    pop.classList.add("open");
+
+    const rect = anchorEl ? anchorEl.getBoundingClientRect() : { top: 120, bottom: 150, left: window.innerWidth / 2 - 140 };
+    const popW = Math.min(290, window.innerWidth - 20);
+    const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.left));
+    const top = (rect.bottom + 210 < window.innerHeight) ? (rect.bottom + 8) : Math.max(12, rect.top - 200);
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+    noteEl.focus();
+  }
+
+  function checkTextSelectionForToolbar() {
+    if (!currentItem) { hideHlToolbar(); return; }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideHlToolbar();
+      return;
+    }
+    const text = sel.toString().replace(/\s+/g, " ").trim();
+    if (text.length < 2) { hideHlToolbar(); return; }
+
+    const range = sel.getRangeAt(0);
+    const commonEl = range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement;
+    if (!commonEl || !commonEl.closest("#appRoot .reader-text") || commonEl.closest("input, textarea, button, .no-print")) {
+      hideHlToolbar();
+      return;
+    }
+
+    const secEl = commonEl.closest("section[id], div[id]");
+    pendingSelection = {
+      text,
+      sectionId: secEl ? secEl.id : "",
+      range: range.cloneRange()
+    };
+
+    const rect = range.getBoundingClientRect();
+    const tb = document.getElementById("hlToolbar");
+    const speakBtn = document.getElementById("btnHlSpeak");
+    if (!tb) return;
+
+    if (speakBtn) {
+      const hasEn = /[a-zA-Z]{2,}/.test(text);
+      speakBtn.classList.toggle("hidden", !hasEn);
+    }
+
+    tb.classList.add("open");
+    const tbW = tb.offsetWidth || 260;
+    const tbH = tb.offsetHeight || 40;
+    const left = Math.max(10, Math.min(window.innerWidth - tbW - 10, rect.left + (rect.width - tbW) / 2));
+    const top = rect.top - tbH - 10 > 8 ? (rect.top - tbH - 10) : Math.min(window.innerHeight - tbH - 10, rect.bottom + 10);
+    tb.style.left = left + "px";
+    tb.style.top = top + "px";
+  }
+
+  /* ===== دفترچه هایلایت‌ها و یادداشت‌ها (Kindle Notebook / Readwise style) ===== */
+  function openNotebookModal(scopeItemId) {
+    notebookScopeItemId = scopeItemId || null;
+    notebookColorFilter = "all";
+    renderNotebookModal();
+    document.getElementById("notebookModal").classList.add("open");
+  }
+
+  function renderNotebookModal() {
+    const titleEl = document.getElementById("nbTitle");
+    const bodyEl = document.getElementById("nbBody");
+    const filtersWrap = document.getElementById("nbColorFilters");
+    if (!bodyEl) return;
+
+    filtersWrap.querySelectorAll("[data-nb-color]").forEach(b => {
+      b.classList.toggle("btn-primary", b.dataset.nbColor === notebookColorFilter);
+    });
+
+    const targetItems = notebookScopeItemId
+      ? library.filter(x => x.id === notebookScopeItemId)
+      : library.slice();
+
+    if (notebookScopeItemId && currentItem && !targetItems.length) {
+      targetItems.push(currentItem);
+    }
+
+    if (titleEl) {
+      titleEl.textContent = notebookScopeItemId && targetItems[0]
+        ? `🖍️ نکات و هایلایت‌های «${targetItems[0].unit}»`
+        : "🖍️ دفترچه کل هایلایت‌ها و یادداشت‌های کتابخانه";
+    }
+
+    const entries = [];
+    targetItems.forEach(item => {
+      const p = getProg(item.id);
+      const hls = (p.highlights || []).filter(h => notebookColorFilter === "all" || h.color === notebookColorFilter);
+      const hasUnitNote = notebookColorFilter === "all" && p.unitNote && p.unitNote.trim();
+      if (hls.length || hasUnitNote) {
+        entries.push({ item, highlights: hls, unitNote: hasUnitNote ? p.unitNote.trim() : "" });
+      }
+    });
+
+    bodyEl.innerHTML = "";
+    if (notebookScopeItemId) {
+      const sw = document.createElement("div");
+      sw.style.marginBottom = "10px";
+      const btnAll = document.createElement("button");
+      btnAll.type = "button";
+      btnAll.className = "btn btn-sm";
+      btnAll.textContent = "📚 نمایش نکات همه فصل‌های کتابخانه";
+      btnAll.onclick = () => { notebookScopeItemId = null; renderNotebookModal(); };
+      sw.appendChild(btnAll);
+      bodyEl.appendChild(sw);
+    }
+
+    if (!entries.length) {
+      bodyEl.innerHTML += `
+        <div style="text-align:center; padding:26px 12px; color:var(--muted);">
+          <div style="font-size:2rem; margin-bottom:6px;">🖍️</div>
+          <strong>هنوز هایلایت یا یادداشتی ثبت نشده!</strong><br>
+          <span style="font-size:0.84rem;">داخل هر فصل (زبان یا کتاب مطالعه) هر جمله‌ای را با ماوس یا لمس انتخاب کن تا قلم هایلایتر ۴ رنگ و دکمه یادداشت ظاهر شود.</span>
+        </div>`;
+      return;
+    }
+
+    entries.forEach(({ item, highlights, unitNote }) => {
+      const grp = document.createElement("div");
+      grp.style.marginBottom = "16px";
+      const head = document.createElement("div");
+      head.style.display = "flex"; head.style.justifyContent = "space-between"; head.style.alignItems = "center"; head.style.gap = "8px"; head.style.marginBottom = "8px";
+      head.innerHTML = `<div><span class="badge ${item.mode === "book" ? "b-amber" : "b-green"}">${esc(item.book)}</span> <strong>${esc(item.unit)}</strong></div>`;
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "btn btn-sm";
+      jumpBtn.textContent = "📖 رفتن به فصل";
+      jumpBtn.onclick = () => {
+        document.getElementById("notebookModal").classList.remove("open");
+        openItem(item);
+      };
+      head.appendChild(jumpBtn);
+      grp.appendChild(head);
+
+      if (unitNote) {
+        const un = document.createElement("div");
+        un.className = "box-blue";
+        un.innerHTML = `<strong>📝 یادداشت کلی فصل:</strong><div style="margin-top:3px;">${formatRich(unitNote)}</div>`;
+        grp.appendChild(un);
+      }
+
+      highlights.forEach(hl => {
+        const card = document.createElement("div");
+        card.className = "hl-item-card c-" + (hl.color || "yellow");
+        card.innerHTML = `
+          <div style="font-size:0.9rem;">«${esc(hl.text)}»</div>
+          ${hl.note ? `<div style="margin-top:6px; font-size:0.83rem; color:var(--primary-2);">📝 ${formatRich(hl.note)}</div>` : ""}
+          <div class="btn-row" style="margin-top:7px; justify-content:flex-end;">
+            <button type="button" class="btn btn-sm" data-nb-ai="1">🤖 توضیح AI</button>
+            <button type="button" class="btn btn-danger btn-sm" data-nb-del="1">🗑️ حذف</button>
+          </div>`;
+        card.querySelector("[data-nb-ai]").onclick = () => {
+          document.getElementById("notebookModal").classList.remove("open");
+          if (KP.ai && KP.ai.askSelection) KP.ai.askSelection(hl.text);
+        };
+        card.querySelector("[data-nb-del]").onclick = () => {
+          const p = getProg(item.id);
+          p.highlights = (p.highlights || []).filter(x => x.id !== hl.id);
+          saveProg(item.id, p);
+          if (currentItem && currentItem.id === item.id) {
+            const m = document.querySelector(`mark[data-hl-id="${hl.id}"]`);
+            if (m && m.parentNode) m.replaceWith(document.createTextNode(m.textContent));
+            updateReaderHlBadge();
+          }
+          renderNotebookModal();
+        };
+        grp.appendChild(card);
+      });
+      bodyEl.appendChild(grp);
+    });
+  }
+
+  function compileNotebookText() {
+    const targetItems = notebookScopeItemId
+      ? library.filter(x => x.id === notebookScopeItemId)
+      : library.slice();
+    const lines = ["=== دفترچه نکات و هایلایت‌های Ketabkhan Pro ==="];
+    targetItems.forEach(item => {
+      const p = getProg(item.id);
+      const hls = (p.highlights || []).filter(h => notebookColorFilter === "all" || h.color === notebookColorFilter);
+      const note = notebookColorFilter === "all" ? (p.unitNote || "").trim() : "";
+      if (!hls.length && !note) return;
+      lines.push(`\n## ${item.book} — ${item.unit}`);
+      if (note) lines.push(`یادداشت فصل: ${note}`);
+      hls.forEach((h, i) => {
+        lines.push(`${i + 1}) «${h.text}»` + (h.note ? `\n   یادداشت: ${h.note}` : ""));
+      });
+    });
+    return lines.join("\n");
+  }
+
+  /* ===== پنل تنظیمات خواندن (Aa شبیه فیدیبو و کیندل) ===== */
+  function buildComfortControl() {
+    const wrap = document.createElement("div");
+    wrap.className = "comfort-wrap";
+    wrap.innerHTML = `
+      <button type="button" class="btn btn-sm" id="btnComfortToggle" title="تنظیمات فونت، عرض صفحه و حالت تمرکز">Aa خواندن</button>
+      <div class="comfort-popover" id="comfortPop">
+        <div class="comfort-row">
+          <span>اندازه متن</span>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" id="cfFDec">A-</button>
+            <strong id="cfFVal" style="min-width:34px; text-align:center;">${toFa(readerFont)}</strong>
+            <button type="button" class="btn btn-sm" id="cfFInc">A+</button>
+          </div>
+        </div>
+        <div class="comfort-row">
+          <span>فاصله خطوط</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn ${readerPrefs.lineHeight === 1.65 ? "active" : ""}" data-lh="1.65">فشرده</button>
+            <button type="button" class="seg-btn ${readerPrefs.lineHeight === 1.95 ? "active" : ""}" data-lh="1.95">متعادل</button>
+            <button type="button" class="seg-btn ${readerPrefs.lineHeight === 2.25 ? "active" : ""}" data-lh="2.25">راحت</button>
+          </div>
+        </div>
+        <div class="comfort-row">
+          <span>عرض صفحه</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn ${readerPrefs.width === "narrow" ? "active" : ""}" data-rw="narrow">کتابی</button>
+            <button type="button" class="seg-btn ${readerPrefs.width === "normal" ? "active" : ""}" data-rw="normal">عادی</button>
+            <button type="button" class="seg-btn ${readerPrefs.width === "wide" ? "active" : ""}" data-rw="wide">عریض</button>
+          </div>
+        </div>
+        <div class="comfort-row">
+          <span>تم صفحه</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn ${currentTheme === "light" ? "active" : ""}" data-th="light">☀️ روشن</button>
+            <button type="button" class="seg-btn ${currentTheme === "sepia" ? "active" : ""}" data-th="sepia">📜 کرم</button>
+            <button type="button" class="seg-btn ${currentTheme === "dark" ? "active" : ""}" data-th="dark">🌙 شب</button>
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm ${focusMode ? "btn-primary" : ""}" id="cfFocus" style="width:100%; justify-content:center;">
+          ${focusMode ? "✖ خروج از حالت تمرکز" : "🎯 حالت تمرکز تمام‌صفحه"}
+        </button>
+      </div>`;
+
+    const pop = wrap.querySelector("#comfortPop");
+    wrap.querySelector("#btnComfortToggle").onclick = e => {
+      e.stopPropagation();
+      pop.classList.toggle("open");
+    };
+    pop.onclick = e => e.stopPropagation();
+
+    wrap.querySelector("#cfFDec").onclick = () => {
+      applyFont(readerFont - 1);
+      wrap.querySelector("#cfFVal").textContent = toFa(readerFont);
+    };
+    wrap.querySelector("#cfFInc").onclick = () => {
+      applyFont(readerFont + 1);
+      wrap.querySelector("#cfFVal").textContent = toFa(readerFont);
+    };
+    wrap.querySelectorAll("[data-lh]").forEach(b => {
+      b.onclick = () => {
+        applyReaderPrefs({ lineHeight: parseFloat(b.dataset.lh), width: readerPrefs.width });
+        wrap.querySelectorAll("[data-lh]").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+      };
+    });
+    wrap.querySelectorAll("[data-rw]").forEach(b => {
+      b.onclick = () => {
+        applyReaderPrefs({ lineHeight: readerPrefs.lineHeight, width: b.dataset.rw });
+        wrap.querySelectorAll("[data-rw]").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+      };
+    });
+    wrap.querySelectorAll("[data-th]").forEach(b => {
+      b.onclick = () => {
+        applyTheme(b.dataset.th);
+        wrap.querySelectorAll("[data-th]").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+      };
+    });
+    wrap.querySelector("#cfFocus").onclick = function () {
+      setFocusMode(!focusMode);
+      this.classList.toggle("btn-primary", focusMode);
+      this.textContent = focusMode ? "✖ خروج از حالت تمرکز" : "🎯 حالت تمرکز تمام‌صفحه";
+      pop.classList.remove("open");
+    };
+    return wrap;
+  }
+
+  /* ===== یادداشت شخصی سریع فصل (قسمت درسی و کتاب) ===== */
+  function buildUnitScratchpad(item) {
+    const p = getProg(item.id);
+    const sec = document.createElement("section");
+    sec.className = "card no-print";
+    sec.id = "sec-unit-note";
+    const det = document.createElement("details");
+    det.className = "acc";
+    if (p.unitNote && p.unitNote.trim()) det.open = true;
+    det.innerHTML = `<summary>📝 یادداشت شخصی من برای این فصل (ذخیره خودکار)</summary><div class="acc-body"></div>`;
+    const ta = document.createElement("textarea");
+    ta.className = "field";
+    ta.style.minHeight = "85px";
+    ta.placeholder = item.mode === "book"
+      ? "برداشت شخصی، ارجاع به صفحات، یا نکاتی که می‌خواهی در ذهن بماند..."
+      : "نکته استاد، رمز حفظ کردن گرامر/لغت، یا تله‌ای که خودت کشف کردی...";
+    ta.value = p.unitNote || "";
+    ta.oninput = () => {
+      const pr = getProg(item.id);
+      pr.unitNote = ta.value;
+      saveProg(item.id, pr);
+    };
+    det.querySelector(".acc-body").appendChild(ta);
+    sec.appendChild(det);
+    return sec;
+  }
+
+  /* ===== پیدا کردن درس از روی کد برنامه ===== */
   function detectEngGroup(item) {
     if (item.mode === "exam") return "exam";
     if (item.mode === "review") return "review";
@@ -237,9 +728,55 @@
     openItem(virtualReview);
   }
 
+  /* ===== تایمر مطالعه ۲۵ دقیقه‌ای (پومودورو جمع‌وجور) ===== */
+  function formatClock(sec) {
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return toFa(String(m).padStart(2, "0")) + ":" + toFa(String(s).padStart(2, "0"));
+  }
+  function updateStudyTimerUI() {
+    const disp = document.getElementById("studyTimerDisp");
+    const pill = document.getElementById("studyTimerPill");
+    const btn = document.getElementById("btnStudyTimer");
+    if (disp) disp.textContent = formatClock(studySecLeft);
+    if (pill) pill.classList.toggle("running", studyRunning);
+    if (btn) btn.textContent = studyRunning ? "⏸️" : "▶️";
+  }
+  function toggleStudyTimer() {
+    if (studyRunning) {
+      studyRunning = false;
+      clearInterval(studyTimerId);
+    } else {
+      if (studySecLeft <= 0) studySecLeft = 25 * 60;
+      studyRunning = true;
+      clearInterval(studyTimerId);
+      studyTimerId = setInterval(() => {
+        if (studySecLeft > 0) {
+          studySecLeft--;
+          updateStudyTimerUI();
+        } else {
+          studyRunning = false;
+          clearInterval(studyTimerId);
+          updateStudyTimerUI();
+          showToast("🎉 ۲۵ دقیقه تمرکز کامل شد! ۵ دقیقه استراحت کن.");
+        }
+      }, 1000);
+    }
+    updateStudyTimerUI();
+  }
+  function resetStudyTimer() {
+    studyRunning = false;
+    clearInterval(studyTimerId);
+    studySecLeft = 25 * 60;
+    updateStudyTimerUI();
+  }
+
   /* ===== سوئیچ تب‌های اصلی ===== */
   function switchTab(tab) {
     stopSpeech(); clearInterval(examTimerId);
+    if (flashcardKeyHandler) { document.removeEventListener("keydown", flashcardKeyHandler); flashcardKeyHandler = null; }
+    setFocusMode(false);
+    hideHlToolbar(); hideHlPopover();
+    document.body.classList.remove("in-reader");
     currentItem = null;
     activeTab = tab;
     document.getElementById("readProgress").style.width = "0%";
@@ -254,13 +791,13 @@
     window.scrollTo(0, 0);
   }
 
-  /* ===== تب ۱: خانه و برنامه امروز (با دکمه‌های مستقیم مرور!) ===== */
+  /* ===== تب ۱: خانه و برنامه امروز (با ادامه مطالعه، آمار، تایمر و دکمه‌های مستقیم مرور!) ===== */
   function renderTodayHub(root) {
     const dObj = SCHEDULE.find(x => x.day === currentTodayDay) || SCHEDULE[0];
     const dateStr = calcJalali(startCfg.month, startCfg.day, dObj.day - 1);
     const examStr = calcJalali(startCfg.month, startCfg.day, 21);
 
-    // محاسبه آمار کل زبان
+    // محاسبه آمار کل زبان و کتاب‌ها
     let totalT = 0, doneT = 0;
     SCHEDULE.forEach(d => d.tasks.forEach((t, i) => {
       const rem = t.units.length ? t.units.filter(u => !omittedSet.has(u)) : [];
@@ -268,6 +805,33 @@
       totalT++; if (checkedMap[`d${d.day}_t${i}`]) doneT++;
     }));
     const pct = totalT ? Math.round((doneT / totalT) * 100) : 0;
+
+    let knownVocab = 0, totalVocab = 0;
+    library.filter(x => x.mode === "lesson").forEach(l => {
+      const p = getProg(l.id);
+      (l.vocab || []).forEach(v => { totalVocab++; if (p.known[v.w]) knownVocab++; });
+    });
+    const books = library.filter(x => x.mode === "book");
+    const booksRead = books.filter(b => getProg(b.id).readDone).length;
+    const totalHighlights = countAllHighlights();
+
+    // بنر ادامه آخرین مطالعه (شبیه فیدیبو و کیندل)
+    const lastMeta = safeGet(LAST_KEY, null);
+    if (lastMeta && lastMeta.id) {
+      const lastItem = library.find(x => x.id === lastMeta.id && x.mode === lastMeta.mode);
+      if (lastItem) {
+        const resBanner = document.createElement("div");
+        resBanner.className = "resume-banner";
+        resBanner.innerHTML = `
+          <div>
+            <div style="font-size:0.78rem; color:var(--muted);">📖 ادامه آخرین مطالعه</div>
+            <div style="font-weight:800; font-size:0.96rem;">${esc(lastItem.book)} — ${esc(lastItem.unit)}</div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="btnResumeLast">ادامه از همان‌جا ◀</button>`;
+        resBanner.querySelector("#btnResumeLast").onclick = () => openItem(lastItem, { resumeScroll: true });
+        root.appendChild(resBanner);
+      }
+    }
 
     const hero = document.createElement("section");
     hero.className = "today-hero";
@@ -280,6 +844,12 @@
           <div style="font-size:0.84rem; color:var(--muted);">هر مرور دکمه مستقیم دارد — مستقیم می‌بردت سر دقیقاً همان بخش بدون گشتن!</div>
         </div>
         <div class="btn-row">
+          <div class="timer-pill ${studyRunning ? "running" : ""}" id="studyTimerPill" title="تایمر تمرکز مطالعه ۲۵ دقیقه‌ای">
+            <span>⏱️</span>
+            <span id="studyTimerDisp">${formatClock(studySecLeft)}</span>
+            <button type="button" class="btn-icon" id="btnStudyTimer" style="padding:1px 6px;">${studyRunning ? "⏸️" : "▶️"}</button>
+            <button type="button" class="btn-icon" id="btnStudyReset" style="padding:1px 5px;" title="ریست تایمر">↺</button>
+          </div>
           <button class="btn btn-sm" id="btnPrevDay">▶ روز قبل</button>
           <button class="btn btn-sm" id="btnNextDay">روز بعد ◀</button>
         </div>
@@ -290,6 +860,27 @@
 
     hero.querySelector("#btnPrevDay").onclick = () => { currentTodayDay = Math.max(1, currentTodayDay - 1); switchTab("today"); };
     hero.querySelector("#btnNextDay").onclick = () => { currentTodayDay = Math.min(21, currentTodayDay + 1); switchTab("today"); };
+    hero.querySelector("#btnStudyTimer").onclick = toggleStudyTimer;
+    hero.querySelector("#btnStudyReset").onclick = resetStudyTimer;
+
+    // نوار خلاصه وضعیت مطالعه
+    const stats = document.createElement("div");
+    stats.className = "stats-strip";
+    stats.innerHTML = `
+      <div class="stat-tile">
+        <div class="stat-val">${toFa(knownVocab)} / ${toFa(totalVocab)}</div>
+        <div class="stat-lbl">🟢 لغات مسلط‌شده</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-val">${toFa(booksRead)} / ${toFa(books.length)}</div>
+        <div class="stat-lbl">📚 فصل‌های مطالعه آزاد</div>
+      </div>
+      <div class="stat-tile" style="cursor:pointer;" id="tileNotebook">
+        <div class="stat-val">${toFa(totalHighlights)}</div>
+        <div class="stat-lbl">🖍️ هایلایت‌ها و یادداشت‌ها</div>
+      </div>`;
+    stats.querySelector("#tileNotebook").onclick = () => openNotebookModal(null);
+    root.appendChild(stats);
 
     // کارهای امروز
     const todayCard = document.createElement("section");
@@ -380,7 +971,7 @@
     }
     root.appendChild(todayCard);
 
-    // دسترسی سریع به مرور ۵ دقیقه قبل خواب + آخرین کتاب مطالعه
+    // دسترسی سریع به مرور ۵ دقیقه قبل خواب + قفسه کتاب‌های مطالعه
     const quickRow = document.createElement("div");
     quickRow.style.display = "grid"; quickRow.style.gridTemplateColumns = "repeat(auto-fit, minmax(260px, 1fr))"; quickRow.style.gap = "14px";
 
@@ -392,12 +983,11 @@
       <button class="btn btn-primary btn-sm" id="btnSleepDeck">🃏 شروع فلش‌کارت تمام لغات سخت</button>`;
     sleepCard.querySelector("#btnSleepDeck").onclick = () => launchLiveReviewDeck(UNITS);
 
-    const books = library.filter(x => x.mode === "book");
     const bookCard = document.createElement("div");
     bookCard.className = "card";
     bookCard.innerHTML = `
       <h3 style="margin:0 0 6px; font-size:1rem;">📚 کتابخانه مطالعه آزاد (${toFa(books.length)} فصل)</h3>
-      <p style="font-size:0.84rem; color:var(--muted); margin:0 0 10px;">کتاب‌های تاریخی و مطالعاتی (مثل «محمد» اثر رودنسون و هر کتاب آینده) با ظاهر کرم کتابی و نقد علمی.</p>
+      <p style="font-size:0.84rem; color:var(--muted); margin:0 0 10px;">کتاب‌های تاریخی و مطالعاتی با قلم هایلایتر، حالت تمرکز و تم کرم کتابی.</p>
       <button class="btn btn-sm" id="btnJumpBooks">📖 رفتن به قفسه کتاب‌ها</button>`;
     bookCard.querySelector("#btnJumpBooks").onclick = () => switchTab("books");
 
@@ -410,7 +1000,7 @@
     }
   }
 
-  /* ===== تب ۲: قفسه زبان انگلیسی (جداشده به کتاب‌ها!) ===== */
+  /* ===== تب ۲: قفسه زبان انگلیسی (با جستجو و فیلتر نشانک!) ===== */
   function renderEnglishShelf(root) {
     const engItems = library.filter(x => x.mode !== "book").sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
     const counts = {
@@ -418,18 +1008,23 @@
       interchange: engItems.filter(x => detectEngGroup(x) === "interchange").length,
       interactions: engItems.filter(x => detectEngGroup(x) === "interactions").length,
       exam: engItems.filter(x => x.mode === "exam").length,
-      review: engItems.filter(x => x.mode === "review").length
+      review: engItems.filter(x => x.mode === "review").length,
+      bookmarked: engItems.filter(x => getProg(x.id).bookmarked).length
     };
 
     const card = document.createElement("section");
     card.className = "card";
     card.innerHTML = `
-      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:14px;">
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
         <div>
           <h2 style="margin:0; font-size:1.15rem;">🇬🇧 کتابخانه زبان انگلیسی</h2>
           <div style="font-size:0.83rem; color:var(--muted);">فصل‌های Interchange و Interactions خودکار جدا و مرتب می‌شوند.</div>
         </div>
         <button class="btn btn-primary btn-sm" id="btnAutoFlash">🃏 فلش‌کارت همه لغات سخت</button>
+      </div>
+      <div class="search-bar">
+        <span>🔍</span>
+        <input type="search" id="inpEngSearch" value="${esc(engSearchQuery)}" placeholder="جستجو در نام فصل، لغت یا گرامر..." />
       </div>
       <div class="btn-row" style="margin-bottom:14px;">
         <button class="btn btn-sm ${engSubTab === "all" ? "btn-primary" : ""}" data-es="all">همه (${toFa(counts.all)})</button>
@@ -437,6 +1032,7 @@
         <button class="btn btn-sm ${engSubTab === "interactions" ? "btn-primary" : ""}" data-es="interactions">📙 Interactions 1 (${toFa(counts.interactions)})</button>
         <button class="btn btn-sm ${engSubTab === "exam" ? "btn-primary" : ""}" data-es="exam">📝 آزمون‌ها (${toFa(counts.exam)})</button>
         <button class="btn btn-sm ${engSubTab === "review" ? "btn-primary" : ""}" data-es="review">🔁 مرورها (${toFa(counts.review)})</button>
+        ${counts.bookmarked ? `<button class="btn btn-sm ${engSubTab === "bookmarked" ? "btn-primary" : ""}" data-es="bookmarked">🔖 نشانک‌ها (${toFa(counts.bookmarked)})</button>` : ""}
       </div>
       <div class="shelf-grid" id="engGrid"></div>`;
     root.appendChild(card);
@@ -444,40 +1040,65 @@
     card.querySelector("#btnAutoFlash").onclick = () => launchLiveReviewDeck(UNITS);
     card.querySelectorAll("[data-es]").forEach(b => b.onclick = () => { engSubTab = b.dataset.es; switchTab("english"); });
 
-    const filtered = engItems.filter(x => engSubTab === "all" || detectEngGroup(x) === engSubTab);
     const grid = card.querySelector("#engGrid");
-    if (!filtered.length) {
-      grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:26px; color:var(--muted);">موردی در این قفسه نیست. با دکمه «➕ افزودن JSON» بالا اضافه کن!</div>`;
-      return;
-    }
-    filtered.forEach(item => {
-      const grp = detectEngGroup(item);
-      const spineCls = grp === "interchange" ? "spine-0" : grp === "interactions" ? "spine-1" : grp === "exam" ? "spine-4" : "spine-3";
-      const prog = getProg(item.id);
-      const vt = (item.vocab || []).length, vd = (item.vocab || []).filter(v => prog.known[v.w]).length;
-      const pct = vt ? Math.round((vd / vt) * 100) : 0;
+    function drawEngGrid() {
+      const q = engSearchQuery.trim().toLowerCase();
+      const filtered = engItems.filter(x => {
+        if (engSubTab === "bookmarked" && !getProg(x.id).bookmarked) return false;
+        if (engSubTab !== "all" && engSubTab !== "bookmarked" && detectEngGroup(x) !== engSubTab) return false;
+        if (!q) return true;
+        const hay = [
+          x.book, x.unit, x.id,
+          ...(x.vocab || []).map(v => (v.w || "") + " " + (v.fa || "")),
+          ...(x.grammar || []).map(g => g.title || "")
+        ].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
 
-      const el = document.createElement("div");
-      el.className = "book-cover-card";
-      el.innerHTML = `
-        <div class="book-spine ${spineCls}">
-          <span class="badge" style="background:rgba(255,255,255,0.2); color:#fff;">${grp === "exam" ? "📝 آزمون" : grp === "review" ? "🔁 مرور" : esc(item.book)}</span>
-          <div style="font-weight:800; font-size:0.95rem; line-height:1.4;">${esc(item.unit)}</div>
-        </div>
-        <div class="book-meta">
-          <div>
-            ${vt ? `<div style="font-size:0.8rem; color:var(--muted);">لغات بلدشده: ${toFa(vd)} از ${toFa(vt)} (${toFa(pct)}%)</div><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : `<div style="font-size:0.8rem; color:var(--muted);">${(item.quiz || []).length} سؤال تعاملی</div>`}
+      grid.innerHTML = "";
+      if (!filtered.length) {
+        grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:26px; color:var(--muted);">${q ? "موردی با این جستجو پیدا نشد." : "موردی در این قفسه نیست. با دکمه «➕ افزودن JSON» بالا اضافه کن!"}</div>`;
+        return;
+      }
+      filtered.forEach(item => {
+        const grp = detectEngGroup(item);
+        const spineCls = grp === "interchange" ? "spine-0" : grp === "interactions" ? "spine-1" : grp === "exam" ? "spine-4" : "spine-3";
+        const prog = getProg(item.id);
+        const vt = (item.vocab || []).length, vd = (item.vocab || []).filter(v => prog.known[v.w]).length;
+        const pct = vt ? Math.round((vd / vt) * 100) : 0;
+        const hlCount = (prog.highlights || []).length;
+
+        const el = document.createElement("div");
+        el.className = "book-cover-card";
+        el.innerHTML = `
+          <div class="book-spine ${spineCls}">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <span class="badge" style="background:rgba(255,255,255,0.2); color:#fff;">${grp === "exam" ? "📝 آزمون" : grp === "review" ? "🔁 مرور" : esc(item.book)}</span>
+              ${prog.bookmarked ? `<span title="نشانک‌شده">🔖</span>` : ""}
+            </div>
+            <div style="font-weight:800; font-size:0.95rem; line-height:1.4;">${esc(item.unit)}</div>
           </div>
-          <div class="btn-row" style="justify-content:space-between;">
-            <button class="btn btn-primary btn-sm" data-open="${esc(item.id)}|${esc(item.mode)}">باز کردن</button>
-            <button class="btn btn-danger btn-sm" data-del="${esc(item.id)}|${esc(item.mode)}">حذف</button>
-          </div>
-        </div>`;
-      grid.appendChild(el);
-    });
+          <div class="book-meta">
+            <div>
+              ${vt ? `<div style="font-size:0.8rem; color:var(--muted);">لغات بلدشده: ${toFa(vd)} از ${toFa(vt)} (${toFa(pct)}%)${hlCount ? ` • 🖍️ ${toFa(hlCount)}` : ""}</div><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : `<div style="font-size:0.8rem; color:var(--muted);">${toFa((item.quiz || []).length)} سؤال تعاملی</div>`}
+            </div>
+            <div class="btn-row" style="justify-content:space-between;">
+              <button class="btn btn-primary btn-sm" data-open="${esc(item.id)}|${esc(item.mode)}">باز کردن</button>
+              <button class="btn btn-danger btn-sm" data-del="${esc(item.id)}|${esc(item.mode)}">حذف</button>
+            </div>
+          </div>`;
+        grid.appendChild(el);
+      });
+    }
+
+    card.querySelector("#inpEngSearch").oninput = e => {
+      engSearchQuery = e.target.value;
+      drawEngGrid();
+    };
+    drawEngGrid();
   }
 
-  /* ===== تب ۳: قفسه کتابخانه مطالعه (فیدیبو-استایل برای رودنسون و هر کتاب آینده!) ===== */
+  /* ===== تب ۳: قفسه کتابخانه مطالعه (فیدیبو-استایل با جستجو، نشانک و تخمین زمان!) ===== */
   function renderBookShelf(root) {
     const bookChapters = library.filter(x => x.mode === "book").sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
     const grouped = new Map();
@@ -499,23 +1120,38 @@
             <h2 style="margin:8px 0 2px; font-size:1.15rem;">📖 ${esc(selectedBookTitle)}</h2>
             ${chs[0].author ? `<div style="font-size:0.84rem; color:var(--muted);">نویسنده / مترجم: ${esc(chs[0].author)}</div>` : ""}
           </div>
-          <span class="badge b-green">${toFa(chs.length)} فصل موجود</span>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm ${bookOnlyBookmarked ? "btn-primary" : ""}" id="btnToggleBkOnly">🔖 فقط نشانک‌ها</button>
+            <span class="badge b-green">${toFa(chs.length)} فصل موجود</span>
+          </div>
         </div>
         <div id="bookChList" style="display:flex; flex-direction:column; gap:10px;"></div>`;
       root.appendChild(card);
-      card.querySelector("#btnBackShelf").onclick = () => { selectedBookTitle = null; switchTab("books"); };
+      card.querySelector("#btnBackShelf").onclick = () => { selectedBookTitle = null; bookOnlyBookmarked = false; switchTab("books"); };
+      card.querySelector("#btnToggleBkOnly").onclick = () => { bookOnlyBookmarked = !bookOnlyBookmarked; switchTab("books"); };
 
       const list = card.querySelector("#bookChList");
-      chs.forEach(ch => {
+      const visibleChs = bookOnlyBookmarked ? chs.filter(c => getProg(c.id).bookmarked) : chs;
+      if (!visibleChs.length) {
+        list.innerHTML = `<div style="text-align:center; padding:22px; color:var(--muted);">هنوز فصلی از این کتاب نشانک نشده است.</div>`;
+        return;
+      }
+      visibleChs.forEach(ch => {
         const p = getProg(ch.id);
         const isRead = !!p.readDone;
+        const hlCount = (p.highlights || []).length;
+        const mins = estimateReadMinutes(ch);
         const row = document.createElement("div");
         row.className = "box";
         row.style.display = "flex"; row.style.flexWrap = "wrap"; row.style.justifyContent = "space-between"; row.style.alignItems = "center"; row.style.gap = "10px";
         row.innerHTML = `
           <div>
-            <div style="font-weight:800; font-size:0.98rem;">${isRead ? "✅ " : "📄 "}${esc(ch.unit)}</div>
-            <div style="font-size:0.82rem; color:var(--muted);">${ch.pages ? "صفحات کتاب: " + esc(ch.pages) + " | " : ""}${(ch.sections || []).length} زیربخش تحلیلی</div>
+            <div style="font-weight:800; font-size:0.98rem;">${isRead ? "✅ " : "📄 "}${p.bookmarked ? "🔖 " : ""}${esc(ch.unit)}</div>
+            <div style="font-size:0.82rem; color:var(--muted);">
+              ${ch.pages ? "صفحات کتاب: " + esc(ch.pages) + " • " : ""}
+              ${toFa((ch.sections || []).length)} زیربخش • ⏱️ ~${toFa(mins)} دقیقه
+              ${hlCount ? ` • 🖍️ ${toFa(hlCount)} هایلایت` : ""}
+            </div>
           </div>
           <div class="btn-row">
             <button class="btn btn-primary btn-sm" data-open="${esc(ch.id)}|book">📖 مطالعه فصل</button>
@@ -527,46 +1163,67 @@
     }
 
     card.innerHTML = `
-      <div style="margin-bottom:14px;">
+      <div style="margin-bottom:12px;">
         <h2 style="margin:0; font-size:1.15rem;">📚 کتابخانه مطالعه آزاد (تاریخ، علوم، کتاب‌های دیگر)</h2>
         <div style="font-size:0.84rem; color:var(--muted);">هر کتابی با پرامپت JSON اضافه کنی، جلد و قفسه اختصاصی خودش را می‌سازد و فصل‌هایش مرتب زیر هم جمع می‌شوند.</div>
+      </div>
+      <div class="search-bar">
+        <span>🔍</span>
+        <input type="search" id="inpBookSearch" value="${esc(bookSearchQuery)}" placeholder="جستجو در نام کتاب، نویسنده یا عنوان فصل..." />
       </div>
       <div class="shelf-grid" id="booksGrid"></div>`;
     root.appendChild(card);
 
     const grid = card.querySelector("#booksGrid");
-    if (!grouped.size) {
-      grid.innerHTML = `
-        <div style="grid-column:1/-1; text-align:center; padding:30px 10px; color:var(--muted);">
-          <div style="font-size:2.2rem;">📚</div>
-          <strong>هنوز کتاب مطالعه‌ای اضافه نکرده‌ای!</strong><br>
-          پرامپت JSON کتاب «محمد» (یا هر کتاب دیگر) را به AI Studio بده و JSON هر فصل را با «➕ افزودن JSON» اینجا ذخیره کن!
-        </div>`;
-      return;
+    function drawBooksGrid() {
+      grid.innerHTML = "";
+      const q = bookSearchQuery.trim().toLowerCase();
+      const entries = Array.from(grouped.entries()).filter(([title, chs]) => {
+        if (!q) return true;
+        const hay = [title, ...chs.map(c => (c.author || "") + " " + (c.unit || ""))].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+
+      if (!entries.length) {
+        grid.innerHTML = `
+          <div style="grid-column:1/-1; text-align:center; padding:30px 10px; color:var(--muted);">
+            <div style="font-size:2.2rem;">📚</div>
+            <strong>${q ? "کتابی با این جستجو پیدا نشد." : "هنوز کتاب مطالعه‌ای اضافه نکرده‌ای!"}</strong><br>
+            ${q ? "" : "پرامپت JSON کتاب «محمد» (یا هر کتاب دیگر) را به AI Studio بده و JSON هر فصل را با «➕ افزودن JSON» اینجا ذخیره کن!"}
+          </div>`;
+        return;
+      }
+
+      let si = 0;
+      entries.forEach(([title, chs]) => {
+        const doneCh = chs.filter(c => getProg(c.id).readDone).length;
+        const hlSum = chs.reduce((acc, c) => acc + (getProg(c.id).highlights || []).length, 0);
+        const pct = Math.round((doneCh / chs.length) * 100);
+        const el = document.createElement("div");
+        el.className = "book-cover-card";
+        el.innerHTML = `
+          <div class="book-spine spine-${(si++ % 5)}">
+            <span class="badge" style="background:rgba(255,255,255,0.22); color:#fff;">📖 کتاب مطالعه</span>
+            <div style="font-weight:800; font-size:1rem; line-height:1.45;">${esc(title)}</div>
+          </div>
+          <div class="book-meta">
+            <div>
+              ${chs[0].author ? `<div style="font-size:0.8rem; color:var(--muted); margin-bottom:4px;">${esc(chs[0].author)}</div>` : ""}
+              <div style="font-size:0.82rem;">${toFa(chs.length)} فصل (${toFa(doneCh)} خوانده‌شده)${hlSum ? ` • 🖍️ ${toFa(hlSum)}` : ""}</div>
+              <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+            </div>
+            <button class="btn btn-primary btn-sm" style="width:100%; justify-content:center;">ورود به فهرست فصل‌ها</button>
+          </div>`;
+        el.onclick = () => { selectedBookTitle = title; switchTab("books"); };
+        grid.appendChild(el);
+      });
     }
 
-    let si = 0;
-    grouped.forEach((chs, title) => {
-      const doneCh = chs.filter(c => getProg(c.id).readDone).length;
-      const pct = Math.round((doneCh / chs.length) * 100);
-      const el = document.createElement("div");
-      el.className = "book-cover-card";
-      el.innerHTML = `
-        <div class="book-spine spine-${(si++ % 5)}">
-          <span class="badge" style="background:rgba(255,255,255,0.22); color:#fff;">📖 کتاب مطالعه</span>
-          <div style="font-weight:800; font-size:1rem; line-height:1.45;">${esc(title)}</div>
-        </div>
-        <div class="book-meta">
-          <div>
-            ${chs[0].author ? `<div style="font-size:0.8rem; color:var(--muted); margin-bottom:4px;">${esc(chs[0].author)}</div>` : ""}
-            <div style="font-size:0.82rem;">${toFa(chs.length)} فصل (${toFa(doneCh)} خوانده‌شده)</div>
-            <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          </div>
-          <button class="btn btn-primary btn-sm" style="width:100%; justify-content:center;">ورود به فهرست فصل‌ها</button>
-        </div>`;
-      el.onclick = () => { selectedBookTitle = title; switchTab("books"); };
-      grid.appendChild(el);
-    });
+    card.querySelector("#inpBookSearch").oninput = e => {
+      bookSearchQuery = e.target.value;
+      drawBooksGrid();
+    };
+    drawBooksGrid();
   }
 
   /* ===== تب ۴: نقشه کامل ۲۱ روزه + حذفیات استاد + تاریخ شروع ===== */
@@ -672,22 +1329,31 @@
   function openItem(item, opts) {
     opts = opts || {};
     stopSpeech(); clearInterval(examTimerId);
+    if (flashcardKeyHandler) { document.removeEventListener("keydown", flashcardKeyHandler); flashcardKeyHandler = null; }
+    hideHlToolbar(); hideHlPopover();
+    document.body.classList.add("in-reader");
     currentItem = item;
     examSubmitted = false; examAnswers = {};
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
     updateAiContext();
+
+    if (!item._isLiveAuto) {
+      safeSet(LAST_KEY, { id: item.id, mode: item.mode, book: item.book, unit: item.unit, at: Date.now() });
+    }
 
     const root = document.getElementById("appRoot");
     root.innerHTML = "";
 
     if (item.mode === "book") {
       renderBookReader(root, item);
+      applySavedHighlights(root, item);
     } else if (item.mode === "review") {
       renderReviewReader(root, item);
     } else if (item.mode === "exam") {
       renderExamReader(root, item);
     } else {
       renderLanguageReader(root, item, opts);
+      applySavedHighlights(root, item);
     }
 
     if (opts.scrollTo) {
@@ -695,6 +1361,9 @@
         const el = document.querySelector(opts.scrollTo);
         if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
       }, 120);
+    } else if (opts.resumeScroll) {
+      const savedY = getProg(item.id).lastScrollY || 0;
+      setTimeout(() => window.scrollTo({ top: savedY, behavior: "smooth" }), 100);
     } else {
       window.scrollTo(0, 0);
     }
@@ -703,7 +1372,7 @@
   /* ===== کتاب‌خوان حرفه‌ای (مخصوص کتاب رودنسون و کتاب‌های مطالعه آزاد!) ===== */
   function renderBookReader(root, item) {
     const prog = getProg(item.id);
-    if (!prog.notes) prog.notes = {};
+    const mins = estimateReadMinutes(item);
 
     const bar = document.createElement("div");
     bar.className = "reader-toolbar no-print";
@@ -718,18 +1387,28 @@
           ${(item.discussions || []).length ? `<a href="#bk-disc">💬 گفتگو</a>` : ""}
         </div>
       </div>
-      <div class="btn-row">
-        <button class="btn btn-sm" id="btnFontDec">A-</button>
-        <button class="btn btn-sm" id="btnFontInc">A+</button>
-        <button class="btn btn-sm" id="btnToggleAcc">📂 باز/بستن جزئیات</button>
-        <button class="btn btn-sm" id="btnPrintBook">🖨️ چاپ</button>
-        <button class="btn btn-sm" id="btnDlStandalone">⬇️ HTML</button>
+      <div class="btn-row" id="bkToolsRight">
+        <button type="button" class="btn btn-sm ${prog.bookmarked ? "btn-active" : ""}" id="btnBookmarkCh" title="نشانک‌گذاری فصل">${prog.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک"}</button>
+        <button type="button" class="btn btn-sm" id="btnChapterHighlights" title="هایلایت‌ها و یادداشت‌های این فصل">🖍️ نکات</button>
+        <button type="button" class="btn btn-sm" id="btnToggleAcc">📂 جزئیات</button>
+        <button type="button" class="btn btn-sm" id="btnPrintBook">🖨️</button>
+        <button type="button" class="btn btn-sm" id="btnDlStandalone">⬇️ HTML</button>
       </div>`;
     root.appendChild(bar);
 
+    const rightTools = bar.querySelector("#bkToolsRight");
+    rightTools.insertBefore(buildComfortControl(), rightTools.firstChild);
+
     bar.querySelector("#btnBackBooks").onclick = () => { selectedBookTitle = item.book; switchTab("books"); };
-    bar.querySelector("#btnFontDec").onclick = () => applyFont(readerFont - 1);
-    bar.querySelector("#btnFontInc").onclick = () => applyFont(readerFont + 1);
+    bar.querySelector("#btnBookmarkCh").onclick = function () {
+      const p = getProg(item.id);
+      p.bookmarked = !p.bookmarked;
+      saveProg(item.id, p);
+      this.classList.toggle("btn-active", p.bookmarked);
+      this.textContent = p.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک";
+      showToast(p.bookmarked ? "🔖 فصل به نشانک‌ها اضافه شد!" : "نشانک برداشته شد.");
+    };
+    bar.querySelector("#btnChapterHighlights").onclick = () => openNotebookModal(item.id);
     let accOpen = false;
     bar.querySelector("#btnToggleAcc").onclick = () => {
       accOpen = !accOpen;
@@ -746,8 +1425,10 @@
         <div>
           <span class="badge b-amber">📖 ${esc(item.book)}</span>
           ${item.pages ? `<span class="badge b-blue">صفحات چاپی: ${esc(item.pages)}</span>` : ""}
+          <span class="badge b-green">⏱️ ~${toFa(mins)} دقیقه مطالعه</span>
           <h1 style="margin:6px 0 4px; font-size:1.3rem;">${esc(item.unit)}</h1>
           ${item.author ? `<div style="font-size:0.84rem; color:var(--muted);">${esc(item.author)}</div>` : ""}
+          <div style="font-size:0.79rem; color:var(--muted); margin-top:4px;">💡 برای هایلایت یا یادداشت، هر بخشی از متن را انتخاب کن!</div>
         </div>
         <label class="btn btn-sm no-print" style="margin:0;">
           <input type="checkbox" id="cbBookDone" ${prog.readDone ? "checked" : ""} /> مطالعه تمام شد ✅
@@ -791,11 +1472,12 @@
       root.appendChild(sec);
     }
 
-    // ۳. زیربخش‌های اصلی (خلاصه شفاف + روایت کامل کتاب داخل آکاردئون + ۳ کادر نقد علمی + زاویه تاریخ ایران)
+    // ۳. زیربخش‌های اصلی
     const secsWrap = document.createElement("div"); secsWrap.id = "bk-secs";
     (item.sections || []).forEach((s, idx) => {
       const card = document.createElement("section");
       card.className = "card reader-text";
+      card.id = "bk-sec-" + idx;
       let h = `
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
           <h2 style="margin:0; font-size:1.12rem; color:var(--primary);">${toFa(idx + 1)}. ${formatRich(s.title)}</h2>
@@ -828,7 +1510,7 @@
       root.appendChild(sec);
     }
 
-    // ۵. ایستگاه گفتگو (ذخیره خودکار + کپی + ارسال مستقیم به چت زنده AI!)
+    // ۵. ایستگاه گفتگو
     if ((item.discussions || []).length) {
       const sec = document.createElement("section");
       sec.className = "card reader-text no-print"; sec.id = "bk-disc";
@@ -842,7 +1524,7 @@
         ta.className = "field";
         ta.placeholder = "تحلیل و نظرت را اینجا بنویس (ذخیره خودکار)...";
         ta.value = prog.notes["q" + i] || "";
-        ta.oninput = () => { const p = getProg(item.id); if (!p.notes) p.notes = {}; p.notes["q" + i] = ta.value; saveProg(item.id, p); };
+        ta.oninput = () => { const p = getProg(item.id); p.notes["q" + i] = ta.value; saveProg(item.id, p); };
         wrap.appendChild(ta);
         sec.appendChild(wrap);
       });
@@ -879,12 +1561,16 @@
       sec.appendChild(btnBar); sec.appendChild(outTa);
       root.appendChild(sec);
     }
+
+    // ۶. یادداشت سریع فصل
+    root.appendChild(buildUnitScratchpad(item));
   }
 
-  /* ===== جزوه‌خوان زبان انگلیسی (لغات صوتی، گرامر، ریدینگ، تمرین، آزمونک تصادفی) ===== */
+  /* ===== جزوه‌خوان زبان انگلیسی (لغات صوتی، گرامر، ریدینگ، تمرین، هایلایتر، آزمونک تصادفی) ===== */
   function renderLanguageReader(root, item, opts) {
     let hideFa = !!opts.hideFa;
     let vocabFilter = opts.vocabFilter || "all";
+    const prog = getProg(item.id);
 
     const navItems = [];
     if ((item.vocab || []).length) navItems.push(["#sec-vocab", "🟢 لغات"]);
@@ -903,15 +1589,26 @@
         <button class="btn btn-sm" id="btnBackEng">▶ قفسه زبان</button>
         <div class="sec-nav">${navItems.map(x => `<a href="${x[0]}">${x[1]}</a>`).join("")}</div>
       </div>
-      <div class="btn-row">
-        <button class="btn btn-sm" id="btnFDec">A-</button>
-        <button class="btn btn-sm" id="btnFInc">A+</button>
-        <button class="btn btn-sm" id="btnDlEng">⬇️ HTML</button>
+      <div class="btn-row" id="engToolsRight">
+        <button type="button" class="btn btn-sm ${prog.bookmarked ? "btn-active" : ""}" id="btnBookmarkCh" title="نشانک‌گذاری درس">${prog.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک"}</button>
+        <button type="button" class="btn btn-sm" id="btnChapterHighlights" title="هایلایت‌ها و یادداشت‌های این فصل">🖍️ نکات</button>
+        <button type="button" class="btn btn-sm" id="btnDlEng">⬇️ HTML</button>
       </div>`;
     root.appendChild(bar);
+
+    const rightTools = bar.querySelector("#engToolsRight");
+    rightTools.insertBefore(buildComfortControl(), rightTools.firstChild);
+
     bar.querySelector("#btnBackEng").onclick = () => switchTab("english");
-    bar.querySelector("#btnFDec").onclick = () => applyFont(readerFont - 1);
-    bar.querySelector("#btnFInc").onclick = () => applyFont(readerFont + 1);
+    bar.querySelector("#btnBookmarkCh").onclick = function () {
+      const p = getProg(item.id);
+      p.bookmarked = !p.bookmarked;
+      saveProg(item.id, p);
+      this.classList.toggle("btn-active", p.bookmarked);
+      this.textContent = p.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک";
+      showToast(p.bookmarked ? "🔖 درس نشانک شد!" : "نشانک برداشته شد.");
+    };
+    bar.querySelector("#btnChapterHighlights").onclick = () => openNotebookModal(item.id);
     bar.querySelector("#btnDlEng").onclick = exportStandaloneHtml;
 
     const hero = document.createElement("div");
@@ -920,7 +1617,7 @@
       <span class="badge b-green">📘 جزوه سبک خیلی سبز</span>
       <span class="badge b-blue">${esc(item.book)}</span>
       <h1 style="margin:6px 0 4px; font-size:1.22rem;">${esc(item.unit)}</h1>
-      <div style="font-size:0.83rem; color:var(--muted);">🎧 دکمه 🔊 تلفظ آفلاین و 🌐 پشتیبان گوگل ترنسلیت است. هر سؤالی داشتی دکمه «🤖 بپرس از AI» گوشه پایین هست!</div>`;
+      <div style="font-size:0.83rem; color:var(--muted);">🎧 دکمه 🔊 تلفظ آفلاین است • 🖍️ هر جمله یا قاعده‌ای را انتخاب کنی قلم هایلایتر و توضیح فوری AI باز می‌شود!</div>`;
     root.appendChild(hero);
 
     if (item.warning) {
@@ -1089,7 +1786,10 @@
     // ۷. آزمونک (با قابلیت تصادفی‌سازی و تکرار فقط غلط‌ها!)
     if ((item.quiz || []).length) root.appendChild(buildQuizBlock(item, false, !!opts.shuffleQuiz));
 
-    // ۸. گزارش چت
+    // ۸. یادداشت شخصی فصل
+    root.appendChild(buildUnitScratchpad(item));
+
+    // ۹. گزارش چت
     root.appendChild(buildLangReportBlock(item));
   }
 
@@ -1293,7 +1993,7 @@
     root.appendChild(buildLangReportBlock(item));
   }
 
-  /* ===== حالت فلش‌کارت مرور (هوشمند خودکار + JSON مرور) ===== */
+  /* ===== حالت فلش‌کارت مرور (با نوار پیشرفت و میان‌بر کیبورد) ===== */
   function renderReviewReader(root, item) {
     const bar = document.createElement("div"); bar.className = "reader-toolbar";
     bar.innerHTML = `<button class="btn btn-sm" id="bBackR">▶ بازگشت به برنامه امروز</button><span class="badge b-purple">${esc(item.unit)}</span>`;
@@ -1304,11 +2004,25 @@
     let idx = 0, flipped = false;
     if (vocab.length) {
       const sec = document.createElement("section"); sec.className = "card";
-      sec.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center;"><h2 style="margin:0; font-size:1.08rem;">🃏 فلش‌کارت صوتی لغات سخت</h2><span id="fcCnt" class="badge b-purple"></span></div><div id="fcCard" class="fc-box"></div><div class="btn-row" style="justify-content:center; margin-top:12px;"><button class="btn" id="fcP">◀ قبلی</button><button class="btn btn-primary" id="fcOk">✅ یاد گرفتم!</button><button class="btn" id="fcH">🔁 هنوز سخته</button><button class="btn" id="fcN">بعدی ▶</button></div>`;
+      sec.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <h2 style="margin:0; font-size:1.08rem;">🃏 فلش‌کارت صوتی لغات سخت</h2>
+          <span id="fcCnt" class="badge b-purple"></span>
+        </div>
+        <div class="progress-track" style="margin-bottom:12px;"><div class="progress-fill" id="fcBar"></div></div>
+        <div id="fcCard" class="fc-box"></div>
+        <div class="btn-row" style="justify-content:center; margin-top:12px;">
+          <button class="btn" id="fcP">◀ قبلی</button>
+          <button class="btn btn-primary" id="fcOk">✅ یاد گرفتم!</button>
+          <button class="btn" id="fcH">🔁 هنوز سخته</button>
+          <button class="btn" id="fcN">بعدی ▶</button>
+        </div>
+        <div style="text-align:center; font-size:0.75rem; color:var(--muted); margin-top:8px;">میان‌بر کیبورد: Space (برگرداندن) • ←/→ (جابه‌جایی) • 1 (یاد گرفتم) • 2 (سخت)</div>`;
       root.appendChild(sec);
       function drawFC() {
         const v = vocab[idx];
         sec.querySelector("#fcCnt").textContent = `کارت ${toFa(idx + 1)} از ${toFa(vocab.length)}`;
+        sec.querySelector("#fcBar").style.width = Math.round(((idx + 1) / vocab.length) * 100) + "%";
         const box = sec.querySelector("#fcCard"); box.innerHTML = "";
         if (!flipped) {
           const w = document.createElement("div"); w.className = "en"; w.style.fontSize = "1.75rem"; w.style.fontWeight = "800"; w.style.color = "var(--primary)"; w.textContent = v.w;
@@ -1332,10 +2046,10 @@
           box.innerHTML = `<div style="font-size:1.25rem; font-weight:800;">${formatRich(v.fa)}</div>${v.pr ? `<div style="color:var(--muted);">${formatRich(v.pr)}</div>` : ""}${v.ex ? `<div class="en-block" style="background:var(--card); padding:8px 12px; border-radius:9px;">${esc(v.ex)}</div>` : ""}${v.exFa ? `<div style="font-size:0.85rem; color:var(--muted);">${formatRich(v.exFa)}</div>` : ""}`;
         }
       }
-      sec.querySelector("#fcCard").onclick = () => { flipped = !flipped; drawFC(); };
-      sec.querySelector("#fcP").onclick = () => { idx = (idx - 1 + vocab.length) % vocab.length; flipped = false; drawFC(); };
-      sec.querySelector("#fcN").onclick = () => { idx = (idx + 1) % vocab.length; flipped = false; drawFC(); };
-      sec.querySelector("#fcOk").onclick = () => {
+      const doFlip = () => { flipped = !flipped; drawFC(); };
+      const doPrev = () => { idx = (idx - 1 + vocab.length) % vocab.length; flipped = false; drawFC(); };
+      const doNext = () => { idx = (idx + 1) % vocab.length; flipped = false; drawFC(); };
+      const doOk = () => {
         const v = vocab[idx];
         const targetId = v._srcId || item.id;
         const p = getProg(targetId); p.known[v.w] = true; delete p.hard[v.w]; saveProg(targetId, p);
@@ -1343,19 +2057,35 @@
         idx = (idx + 1) % vocab.length; flipped = false; drawFC();
         showToast("✅ عالی! این لغت در فصل اصلی هم تیک «بلدم» خورد!");
       };
-      sec.querySelector("#fcH").onclick = () => {
+      const doHard = () => {
         const v = vocab[idx];
         const targetId = v._srcId || item.id;
         const p = getProg(targetId); p.hard[v.w] = true; p.known[v.w] = false; saveProg(targetId, p);
         idx = (idx + 1) % vocab.length; flipped = false; drawFC();
       };
+
+      sec.querySelector("#fcCard").onclick = doFlip;
+      sec.querySelector("#fcP").onclick = doPrev;
+      sec.querySelector("#fcN").onclick = doNext;
+      sec.querySelector("#fcOk").onclick = doOk;
+      sec.querySelector("#fcH").onclick = doHard;
+
+      flashcardKeyHandler = e => {
+        if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+        if (e.code === "Space") { e.preventDefault(); doFlip(); }
+        else if (e.key === "ArrowLeft") { e.preventDefault(); doNext(); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); doPrev(); }
+        else if (e.key === "1") { e.preventDefault(); doOk(); }
+        else if (e.key === "2") { e.preventDefault(); doHard(); }
+      };
+      document.addEventListener("keydown", flashcardKeyHandler);
       drawFC();
     }
     if ((item.quiz || []).length) root.appendChild(buildQuizBlock(item, false, true));
     root.appendChild(buildLangReportBlock(item));
   }
 
-  /* ===== دانلود فایل JSON تمیز برای فصل فعلی (پشتیبان در صورت نبود دسترسی به فایل‌ها) ===== */
+  /* ===== دانلود فایل JSON تمیز برای فصل فعلی ===== */
   function exportChapterJson() {
     if (!currentItem) return;
     const blob = new Blob([JSON.stringify(currentItem, null, 2)], { type: "application/json;charset=utf-8" });
@@ -1384,16 +2114,20 @@
     if (!currentItem) return;
     try {
       const clone = document.documentElement.cloneNode(true);
+      clone.querySelector("body")?.classList.remove("focus-mode");
       const r = clone.querySelector("#appRoot"); if (r) r.innerHTML = "";
       const rp = clone.querySelector("#readProgress"); if (rp) rp.style.width = "0%";
       clone.querySelectorAll(".modal-backdrop").forEach(m => m.classList.remove("open"));
       const dr = clone.querySelector("#aiDrawer"); if (dr) dr.classList.remove("open");
+      const hlt = clone.querySelector("#hlToolbar"); if (hlt) hlt.classList.remove("open");
+      const hlp = clone.querySelector("#hlPopover"); if (hlp) hlp.classList.remove("open");
       const toastEl = clone.querySelector("#toast");
       if (toastEl) { toastEl.classList.remove("show"); toastEl.textContent = ""; }
       const keyEl = clone.querySelector("#inpApiKey");
       if (keyEl) keyEl.removeAttribute("value");
+      const baseEl = clone.querySelector("#inpApiBase");
+      if (baseEl) baseEl.removeAttribute("value");
 
-      // تزریق inline استایل‌های محلی (style.css)
       const localLinks = Array.from(clone.querySelectorAll('link[rel="stylesheet"][href]'))
         .filter(l => isLocalAssetUrl(l.getAttribute("href")));
       for (const linkEl of localLinks) {
@@ -1405,7 +2139,6 @@
         linkEl.replaceWith(styleEl);
       }
 
-      // تزریق inline اسکریپت‌های محلی (schedule.js, ai.js, app.js)
       const localScripts = Array.from(clone.querySelectorAll("script[src]"))
         .filter(s => isLocalAssetUrl(s.getAttribute("src")));
       for (const scriptEl of localScripts) {
@@ -1429,7 +2162,6 @@
       setTimeout(() => URL.revokeObjectURL(url), 10000);
       showToast("⬇️ فایل HTML مستقل (همراه با CSS و JS داخلی) دانلود شد!");
     } catch (err) {
-      // در حالت باز کردن مستقیم file:// که مرورگر fetch محلی را می‌بندد، خروجی JSON تمیز بده
       exportChapterJson();
     }
   }
@@ -1450,6 +2182,7 @@
 
     applyTheme(safeGet(THEME_KEY, "light"));
     applyFont(safeGet(FONT_KEY, 16));
+    applyReaderPrefs(safeGet(PREFS_KEY, { lineHeight: 1.95, width: "normal" }));
 
     if (KP.ai && typeof KP.ai.init === "function") {
       KP.ai.init({
@@ -1469,13 +2202,23 @@
       window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
     }
 
-    // نوار پیشرفت اسکرول مطالعه
+    // نوار پیشرفت اسکرول + ذخیره خودکار محل مطالعه
     window.addEventListener("scroll", () => {
       const bar = document.getElementById("readProgress");
       if (!bar) return;
       if (!currentItem) { bar.style.width = "0%"; return; }
       const h = document.documentElement.scrollHeight - window.innerHeight;
       bar.style.width = (h > 0 ? Math.min(100, Math.round((window.scrollY / h) * 100)) : 0) + "%";
+
+      if (!currentItem._isLiveAuto) {
+        clearTimeout(scrollSaveTm);
+        scrollSaveTm = setTimeout(() => {
+          if (!currentItem) return;
+          const p = getProg(currentItem.id);
+          p.lastScrollY = Math.round(window.scrollY);
+          saveProg(currentItem.id, p);
+        }, 450);
+      }
     });
 
     // باز کردن خودکار آکاردئون‌ها هنگام چاپ
@@ -1486,6 +2229,93 @@
     window.addEventListener("afterprint", () => {
       prevAccState.forEach(x => { x.d.open = x.o; });
     });
+
+    // کلید Escape برای بستن مودال‌ها، پاپ‌اورها و حالت تمرکز
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        hideHlToolbar();
+        hideHlPopover();
+        document.querySelectorAll(".comfort-popover.open").forEach(p => p.classList.remove("open"));
+        document.querySelectorAll(".modal-backdrop.open").forEach(m => m.classList.remove("open"));
+        if (focusMode) setFocusMode(false);
+      }
+    });
+
+    // رویدادهای قلم هایلایتر
+    let selTm = null;
+    document.addEventListener("mouseup", () => { clearTimeout(selTm); selTm = setTimeout(checkTextSelectionForToolbar, 30); });
+    document.addEventListener("touchend", () => { clearTimeout(selTm); selTm = setTimeout(checkTextSelectionForToolbar, 120); });
+
+    const hlToolbar = document.getElementById("hlToolbar");
+    if (hlToolbar) {
+      hlToolbar.addEventListener("mousedown", e => e.preventDefault()); // حفظ انتخاب متن هنگام کلیک روی دکمه‌ها
+      hlToolbar.querySelectorAll("[data-hl-color]").forEach(btn => {
+        btn.onclick = () => createHighlightFromPending(btn.dataset.hlColor, false);
+      });
+      document.getElementById("btnHlWithNote").onclick = () => createHighlightFromPending("yellow", true);
+      document.getElementById("btnHlSpeak").onclick = () => {
+        if (pendingSelection && pendingSelection.text) speakText(pendingSelection.text, 0.95);
+        hideHlToolbar();
+      };
+      document.getElementById("btnHlAskAi").onclick = () => {
+        const txt = pendingSelection ? pendingSelection.text : "";
+        hideHlToolbar();
+        if (txt && KP.ai && KP.ai.askSelection) KP.ai.askSelection(txt);
+      };
+    }
+
+    // رویدادهای پاپ‌اور ویرایش هایلایت
+    document.getElementById("btnCloseHlPop").onclick = hideHlPopover;
+    document.getElementById("btnSaveHlNote").onclick = () => {
+      if (!activeHlEdit) return;
+      const { itemId, hlId } = activeHlEdit;
+      const p = getProg(itemId);
+      const hl = (p.highlights || []).find(x => x.id === hlId);
+      if (hl) {
+        hl.note = document.getElementById("hlPopNote").value.trim();
+        saveProg(itemId, p);
+        const m = document.querySelector(`mark[data-hl-id="${hlId}"]`);
+        if (m) {
+          if (hl.note) { m.dataset.hasNote = "1"; m.title = "📝 " + hl.note; }
+          else { delete m.dataset.hasNote; m.title = "برای یادداشت یا حذف کلیک کن"; }
+        }
+        showToast("💾 یادداشت ذخیره شد!");
+      }
+      hideHlPopover();
+    };
+    document.getElementById("btnDelHl").onclick = () => {
+      if (!activeHlEdit) return;
+      const { itemId, hlId } = activeHlEdit;
+      const p = getProg(itemId);
+      p.highlights = (p.highlights || []).filter(x => x.id !== hlId);
+      saveProg(itemId, p);
+      const m = document.querySelector(`mark[data-hl-id="${hlId}"]`);
+      if (m && m.parentNode) m.replaceWith(document.createTextNode(m.textContent));
+      updateReaderHlBadge();
+      hideHlPopover();
+      showToast("🗑️ هایلایت حذف شد.");
+    };
+    document.getElementById("btnHlPopAi").onclick = () => {
+      if (!activeHlEdit) return;
+      const { itemId, hlId } = activeHlEdit;
+      const hl = (getProg(itemId).highlights || []).find(x => x.id === hlId);
+      hideHlPopover();
+      if (hl && KP.ai && KP.ai.askSelection) KP.ai.askSelection(hl.text);
+    };
+
+    // رویدادهای دفترچه نکات
+    document.getElementById("btnNotebook").onclick = () => openNotebookModal(null);
+    document.getElementById("btnCloseNotebook").onclick = () => document.getElementById("notebookModal").classList.remove("open");
+    document.getElementById("nbColorFilters").querySelectorAll("[data-nb-color]").forEach(btn => {
+      btn.onclick = () => {
+        notebookColorFilter = btn.dataset.nbColor;
+        renderNotebookModal();
+      };
+    });
+    document.getElementById("btnCopyNotebook").onclick = () => copyTextReliable(compileNotebookText());
+
+    // خروج از حالت تمرکز
+    document.getElementById("btnExitFocus").onclick = () => setFocusMode(false);
 
     // رویدادهای هدر
     document.getElementById("goHomeBrand").onclick = () => switchTab("today");
@@ -1512,7 +2342,7 @@
       r.readAsText(f, "UTF-8"); ev.target.value = "";
     };
 
-    // پشتیبان‌گیری و بازیابی یکپارچه (همه کتاب‌ها + زبان + برنامه ۲۱ روزه!)
+    // پشتیبان‌گیری و بازیابی یکپارچه (همه کتاب‌ها + زبان + برنامه ۲۱ روزه + هایلایت‌ها و نشانک‌ها!)
     document.getElementById("btnBackupAll").onclick = () => {
       const progAll = {};
       library.forEach(l => { progAll[l.id] = getProg(l.id); });
@@ -1527,7 +2357,7 @@
       const a = document.createElement("a");
       a.href = url; a.download = "Ketabkhan_Backup.json"; a.click();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
-      showToast("💾 پشتیبان یکپارچه دانلود شد! (برای گوشی در تلگرام بفرست)");
+      showToast("💾 پشتیبان یکپارچه دانلود شد! (شامل کتاب‌ها، هایلایت‌ها و یادداشت‌ها)");
     };
     document.getElementById("inpRestoreAll").onchange = ev => {
       const f = ev.target.files[0]; if (!f) return;
@@ -1542,14 +2372,26 @@
           if (p.start) { startCfg = p.start; safeSet(START_KEY, startCfg); }
           currentTodayDay = computeFirstPendingDay();
           switchTab(activeTab);
-          showToast("✅ کل اطلاعات، فصل‌ها و تیک‌ها با موفقیت بازیابی شد!");
+          showToast("✅ کل اطلاعات، فصل‌ها، هایلایت‌ها و تیک‌ها با موفقیت بازیابی شد!");
         } catch (e) { alert("فایل پشتیبان معتبر نیست: " + e.message); }
       };
       r.readAsText(f, "UTF-8"); ev.target.value = "";
     };
 
-    // کلیک‌های عمومی (صدا + باز کردن / حذف از قفسه‌ها)
+    // کلیک‌های عمومی (صدا + هایلایت کلیک‌شده + بستن پاپ‌اور تنظیمات + باز کردن / حذف از قفسه‌ها)
     document.addEventListener("click", e => {
+      if (!e.target.closest(".comfort-wrap")) {
+        document.querySelectorAll(".comfort-popover.open").forEach(p => p.classList.remove("open"));
+      }
+      const mark = e.target.closest("mark.hl[data-hl-id]");
+      if (mark && currentItem) {
+        e.stopPropagation();
+        openHlPopover(currentItem.id, mark.dataset.hlId, mark);
+        return;
+      }
+      if (!e.target.closest("#hlPopover") && !e.target.closest("#hlToolbar")) {
+        hideHlPopover();
+      }
       const sp = e.target.closest("[data-speak]");
       if (sp) { speakText(sp.dataset.speak, parseFloat(sp.dataset.rate || "1")); return; }
       const op = e.target.closest("[data-open]");

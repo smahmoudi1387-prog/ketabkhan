@@ -15,13 +15,14 @@
   <nav class="topbar">
     <div class="brand" id="goHomeBrand">🏛️ کتابخانه هوشمند من</div>
     <div class="main-tabs">
-      <button class="tab-btn active" data-tab="today">🏠 برنامه امروز</button>
-      <button class="tab-btn" data-tab="english">🇬🇧 زبان انگلیسی</button>
-      <button class="tab-btn" data-tab="books">📚 کتابخانه مطالعه</button>
+      <button class="tab-btn active" data-tab="today">🏠 امروز</button>
+      <button class="tab-btn" data-tab="english">🇬🇧 زبان</button>
+      <button class="tab-btn" data-tab="books">📚 کتاب‌ها</button>
       <button class="tab-btn" data-tab="planner">📅 نقشه ۲۱ روزه</button>
     </div>
     <div class="btn-row">
       <button class="btn btn-primary btn-sm" id="btnOpenAdd">➕ افزودن JSON</button>
+      <button class="btn btn-sm" id="btnNotebook" title="دفترچه همه هایلایت‌ها و یادداشت‌ها">🖍️ دفترچه نکات</button>
       <button class="btn btn-sm" id="btnTheme" title="تغییر تم (روشن / کرم کتابی / شب)">🎨 تم</button>
       <button class="btn btn-sm" id="btnBackupAll" title="پشتیبان کامل برای انتقال به گوشی/لپ‌تاپ">💾 پشتیبان</button>
       <label class="btn btn-sm" style="margin:0;" title="بازیابی فایل پشتیبان">
@@ -33,24 +34,63 @@
 
   <main class="container" id="appRoot"></main>
 
+  <!-- دکمه خروج از حالت تمرکز -->
+  <button type="button" class="exit-focus-btn no-print" id="btnExitFocus">✖ خروج از حالت تمرکز</button>
+
+  <!-- نوار شناور قلم هایلایتر و مطالعه روی متن انتخاب‌شده -->
+  <div class="hl-toolbar no-print" id="hlToolbar" role="toolbar" aria-label="ابزار قلم هایلایتر">
+    <button type="button" class="hl-dot hl-dot-yellow" data-hl-color="yellow" title="هایلایت زرد (نکته مهم)"></button>
+    <button type="button" class="hl-dot hl-dot-green" data-hl-color="green" title="هایلایت سبز (تسلط / تأیید)"></button>
+    <button type="button" class="hl-dot hl-dot-blue" data-hl-color="blue" title="هایلایت آبی (گرامر / تعریف)"></button>
+    <button type="button" class="hl-dot hl-dot-pink" data-hl-color="pink" title="هایلایت صورتی (تله / سخت)"></button>
+    <span class="hl-sep"></span>
+    <button type="button" class="hl-act" id="btnHlWithNote" title="هایلایت با یادداشت">📝 یادداشت</button>
+    <button type="button" class="hl-act hidden" id="btnHlSpeak" title="تلفظ انگلیسی">🔊</button>
+    <button type="button" class="hl-act" id="btnHlAskAi" title="توضیح این بخش با هوش مصنوعی">🤖 AI</button>
+  </div>
+
+  <!-- پاپ‌اور مشاهده/ویرایش/حذف هایلایت کلیک‌شده -->
+  <div class="hl-popover no-print" id="hlPopover">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+      <strong>🖍️ هایلایت و یادداشت</strong>
+      <button type="button" class="btn btn-sm" id="btnCloseHlPop">✖</button>
+    </div>
+    <div id="hlPopQuote" style="font-size:0.8rem; color:var(--muted); border-right:3px solid var(--primary); padding-right:8px; max-height:70px; overflow:auto;"></div>
+    <textarea id="hlPopNote" class="field" style="min-height:68px; font-size:0.84rem;" placeholder="یادداشت شخصی روی این قسمت..."></textarea>
+    <div class="btn-row" style="justify-content:space-between;">
+      <button type="button" class="btn btn-danger btn-sm" id="btnDelHl">🗑️ حذف</button>
+      <div class="btn-row">
+        <button type="button" class="btn btn-sm" id="btnHlPopAi">🤖 بپرس از AI</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnSaveHlNote">💾 ذخیره</button>
+      </div>
+    </div>
+  </div>
+
   <!-- دکمه شناور و پنل چت زنده AI Studio -->
   <button class="ai-fab" id="btnOpenAi">🤖 بپرس از AI</button>
   <aside class="ai-drawer" id="aiDrawer">
     <div class="ai-head">
-      <div>
-        <div style="font-weight:800; font-size:0.95rem;">🤖 دستیار زنده مطالعه (Gemini)</div>
-        <div id="aiContextLabel" style="font-size:0.75rem; color:var(--muted);">زمینه: صفحه اصلی</div>
+      <div style="min-width:0;">
+        <div style="font-weight:800; font-size:0.95rem; display:flex; align-items:center; gap:6px;">
+          <span class="status-dot is-idle" id="aiStatusDot"></span>
+          <span>🤖 دستیار زنده مطالعه (Gemini)</span>
+        </div>
+        <div id="aiContextLabel" style="font-size:0.75rem; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">زمینه: صفحه اصلی</div>
       </div>
       <div class="btn-row">
-        <button class="btn btn-sm" id="btnClearAiChat">🧹</button>
-        <button class="btn btn-sm" id="btnCloseAi">✖</button>
+        <button class="btn btn-sm" id="btnClearAiChat" title="پاک کردن گفتگو">🧹</button>
+        <button class="btn btn-sm" id="btnCloseAi" title="بستن">✖</button>
       </div>
     </div>
 
-    <details style="padding:8px 12px; border-bottom:1px solid var(--border); background:var(--soft); font-size:0.8rem;">
+    <details id="aiSettingsDetails" style="padding:8px 12px; border-bottom:1px solid var(--border); background:var(--soft); font-size:0.8rem;">
       <summary style="cursor:pointer; font-weight:700;">⚙️ تنظیمات اتصال مستقیم (کلید رایگان AI Studio)</summary>
-      <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
-        <input type="password" id="inpApiKey" placeholder="کلید API را اینجا پیست کن (AIza...)" style="padding:6px 8px; border-radius:7px; border:1px solid var(--border); background:var(--card); color:var(--text); direction:ltr;" />
+      <div style="margin-top:8px; display:flex; flex-direction:column; gap:7px;">
+        <div id="aiConnStatus" class="ai-status-pill is-idle">⚪ کلید API وارد نشده</div>
+        <div style="display:flex; gap:5px; align-items:center;">
+          <input type="password" id="inpApiKey" placeholder="کلید API را اینجا پیست کن (AIza...)" style="flex:1; min-width:0; padding:6px 8px; border-radius:7px; border:1px solid var(--border); background:var(--card); color:var(--text); direction:ltr;" />
+          <button type="button" class="btn btn-sm" id="btnToggleApiKey" title="نمایش/مخفی کردن کلید">👁️</button>
+        </div>
         <div style="display:flex; gap:6px; align-items:center;">
           <input type="text" id="selAiModel" list="aiModelList" value="gemini-3.8-flash" placeholder="gemini-3.8-flash" style="flex:1; min-width:0; padding:6px 8px; border-radius:7px; border:1px solid var(--border); background:var(--card); color:var(--text); direction:ltr;" />
           <datalist id="aiModelList">
@@ -60,23 +100,25 @@
           </datalist>
           <button type="button" class="btn btn-sm" id="btnFetchModels" style="white-space:nowrap;">🔄 دریافت مدل‌های فعال</button>
         </div>
+        <div id="aiModelChips" class="ai-model-chips hidden"></div>
+        <input type="url" id="inpApiBase" placeholder="آدرس پروکسی اختیاری (خالی = سرور مستقیم گوگل)" style="padding:5px 8px; border-radius:7px; border:1px solid var(--border); background:var(--card); color:var(--text); direction:ltr; font-size:0.76rem;" />
         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
-          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--primary);">🔗 دریافت کلید رایگان از Google AI Studio</a>
-          <button type="button" class="btn btn-primary btn-sm" id="btnSaveApi">ذخیره کلید</button>
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--primary);">🔗 دریافت کلید رایگان AI Studio</a>
+          <button type="button" class="btn btn-primary btn-sm" id="btnSaveApi">💾 ذخیره و تست اتصال</button>
         </div>
       </div>
     </details>
 
     <div class="ai-msgs" id="aiMsgs">
       <div class="ai-bubble ai-bot">
-        سلام! هر سؤالی وسط خواندن گرامر، لغت یا کتاب تاریخی برات پیش آمد همین‌جا بپرس؛ من دقیقاً می‌دانم روی کدام فصل هستی! 😊<br>
-        <span style="font-size:0.78rem; color:var(--muted);">(اگر کلید API وارد کنی زنده همین‌جا جواب می‌دهم؛ وگرنه دکمه «کپی + باز کردن AI Studio» کارت را ۱ ثانیه‌ای راه می‌اندازد.)</span>
+        سلام! هر سؤالی وسط خواندن گرامر، لغت یا کتاب تاریخی برات پیش آمد همین‌جا بپرس؛ یا هر جمله‌ای از متن را انتخاب کن و دکمه «🤖 AI» را بزن! 😊<br>
+        <span style="font-size:0.78rem; color:var(--muted);">(اگر کلید API وارد کنی با «ذخیره و تست اتصال» خودکار مدل فعال حسابت را پیدا می‌کند؛ در غیر این صورت دکمه «🌐 کپی + باز کردن AI Studio» همیشه کار می‌کند.)</span>
       </div>
     </div>
 
     <div class="ai-foot">
       <div class="btn-row" id="aiQuickChips" style="margin-bottom:6px;"></div>
-      <textarea id="aiPromptIn" class="field" style="min-height:64px;" placeholder="سؤالت را بنویس..."></textarea>
+      <textarea id="aiPromptIn" class="field" style="min-height:64px;" placeholder="سؤالت را بنویس... (ارسال سریع: Ctrl+Enter)"></textarea>
       <div class="btn-row" style="margin-top:6px; justify-content:space-between;">
         <button class="btn btn-primary btn-sm" id="btnSendAiLive">🚀 ارسال زنده (API)</button>
         <button class="btn btn-sm" id="btnSendAiWeb">🌐 کپی + باز کردن AI Studio</button>
@@ -102,6 +144,27 @@
           <button class="btn btn-primary" id="btnSavePaste">✅ ذخیره و باز کردن</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- مودال دفترچه هایلایت‌ها و یادداشت‌ها (شبیه Kindle Notebook و Readwise) -->
+  <div class="modal-backdrop" id="notebookModal">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+        <h3 style="margin:0;" id="nbTitle">🖍️ دفترچه هایلایت‌ها و یادداشت‌ها</h3>
+        <button class="btn btn-sm" id="btnCloseNotebook">✖ بستن</button>
+      </div>
+      <div class="btn-row" style="justify-content:space-between; margin-bottom:10px;">
+        <div class="btn-row" id="nbColorFilters">
+          <button type="button" class="btn btn-sm btn-primary" data-nb-color="all">همه</button>
+          <button type="button" class="btn btn-sm" data-nb-color="yellow">🟡 مهم</button>
+          <button type="button" class="btn btn-sm" data-nb-color="green">🟢 تأیید</button>
+          <button type="button" class="btn btn-sm" data-nb-color="blue">🔵 گرامر/نکته</button>
+          <button type="button" class="btn btn-sm" data-nb-color="pink">🩷 سخت/تله</button>
+        </div>
+        <button type="button" class="btn btn-sm" id="btnCopyNotebook">📋 کپی همه نکات</button>
+      </div>
+      <div id="nbBody"></div>
     </div>
   </div>
 
