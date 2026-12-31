@@ -43,26 +43,50 @@ body.theme-sepia {
   --hl-pink: rgba(244, 152, 196, 0.44);
 }
 
+/* تم شب خالص OLED (مناسب صفحات OLED و محافظت چشم — پیکسل‌های مشکی کاملاً خاموش!) */
 body.theme-dark {
-  --bg: #0e1312;
-  --card: #161f1d;
-  --soft: #1f2b28;
-  --text: #e7efec;
-  --muted: #98aca4;
-  --border: #2c3b36;
-  --topbar-bg: rgba(22, 31, 29, 0.92);
-  --primary: #22c55e;
-  --primary-2: #4ade80;
-  --primary-soft: #123321;
-  --blue-bg: #132138; --blue-bd: #60a5fa; --blue-tx: #bfdbfe;
-  --amber-bg: #2e200d; --amber-bd: #f59e0b; --amber-tx: #fde68a;
-  --red-bg: #2f1416; --red-bd: #f87171; --red-tx: #fecaca;
-  --purple-bg: #221738; --purple-bd: #a78bfa; --purple-tx: #ddd6fe;
-  --iran-bg: #102a22; --iran-bd: #34d399; --iran-tx: #a7f3d0;
-  --hl-yellow: rgba(234, 179, 8, 0.34);
-  --hl-green: rgba(34, 197, 94, 0.30);
-  --hl-blue: rgba(59, 130, 246, 0.34);
-  --hl-pink: rgba(236, 72, 153, 0.34);
+  --bg: #000000;
+  --card: #070808;
+  --soft: #101212;
+  --text: #c8c1b5;
+  --muted: #858076;
+  --border: #1e2321;
+  --topbar-bg: rgba(0, 0, 0, 0.96);
+  --primary: #2ea043;
+  --primary-2: #56c271;
+  --primary-soft: #071b0e;
+  --accent: #c68a32;
+  --blue-bg: #050e1c; --blue-bd: #3b72b8; --blue-tx: #9ec0e6;
+  --amber-bg: #140e03; --amber-bd: #b57e26; --amber-tx: #d9be82;
+  --red-bg: #170608; --red-bd: #b84b4b; --red-tx: #e0a6a6;
+  --purple-bg: #10081a; --purple-bd: #7f5ec2; --purple-tx: #c2b0e6;
+  --iran-bg: #04150d; --iran-bd: #2a8a5e; --iran-tx: #92d1b2;
+  --hl-yellow: rgba(202, 160, 20, 0.28);
+  --hl-green: rgba(34, 160, 82, 0.26);
+  --hl-blue: rgba(56, 120, 210, 0.28);
+  --hl-pink: rgba(196, 68, 128, 0.28);
+  --shadow: none;
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.85);
+}
+body.theme-dark .today-hero {
+  background: linear-gradient(135deg, #06130b, #050606 72%);
+}
+body.theme-dark .book-spine::after {
+  background: linear-gradient(180deg, rgba(0,0,0,0.12), rgba(0,0,0,0.42));
+}
+body.theme-dark .ai-fab {
+  background: linear-gradient(135deg, #16376b, #4c2885);
+  color: #dcd7ce;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.75);
+}
+body.theme-dark .btn-primary {
+  background: #1f7a38;
+  border-color: #299346;
+  color: #ece8df;
+}
+body.theme-dark .btn-primary:hover {
+  background: #278f44;
+  color: #f5f2eb;
 }
 
 * { box-sizing: border-box; }
@@ -547,6 +571,107 @@ body.focus-mode .pdf-frame { height: calc(100vh - 108px); }
 .pdf-bm-chip .bm-x:hover { opacity: 1; }
 .pdf-hl-capture {
   display: flex; flex-direction: column; gap: 8px;
+}
+
+/* ابزارهای پیشرفته راحتی مطالعه فصل‌های هوشمند JSON */
+body.reader-justify .reader-text p,
+body.reader-justify .reader-text .acc-body { text-align: justify; }
+
+/* حالت قلم هایلایتر فعال (یک حرکت = هایلایت فوری!) */
+body.pen-mode .reader-text { cursor: crosshair; }
+.pen-bar {
+  display: none; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--amber-bg); border: 1px solid var(--amber-bd); color: var(--amber-tx);
+  border-radius: 11px; padding: 7px 12px; margin-bottom: 12px; font-size: 0.82rem; font-weight: 700;
+}
+body.pen-mode .pen-bar { display: flex; }
+.pen-dot {
+  width: 20px; height: 20px; border-radius: 50%; border: 2px solid transparent;
+  cursor: pointer; padding: 0; transition: transform 0.14s;
+}
+.pen-dot.active { border-color: var(--text); transform: scale(1.18); }
+
+/* نوار جستجوی داخل متن فصل */
+.chapter-find-bar {
+  display: none; align-items: center; flex-wrap: wrap; gap: 7px;
+  background: var(--card); border: 1px solid var(--primary);
+  border-radius: 11px; padding: 7px 11px; margin-bottom: 12px;
+  box-shadow: var(--shadow);
+}
+.chapter-find-bar.open { display: flex; }
+.chapter-find-bar input {
+  flex: 1; min-width: 150px; border: none; outline: none;
+  background: transparent; color: var(--text); font-family: inherit; font-size: 0.88rem;
+}
+mark.find-hit {
+  background: rgba(245, 158, 11, 0.35); color: inherit;
+  border-radius: 3px; padding: 0 2px;
+}
+mark.find-hit.current {
+  background: #f59e0b; color: #000; font-weight: 700;
+}
+
+/* کشوی فهرست زیربخش‌های فصل (TOC) */
+.toc-drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: 320px; max-width: 88vw;
+  background: var(--card); border-left: 1px solid var(--border); z-index: 330;
+  transform: translateX(105%); transition: transform 0.22s ease;
+  display: flex; flex-direction: column; box-shadow: -8px 0 30px rgba(0, 0, 0, 0.25);
+}
+.toc-drawer.open { transform: translateX(0); }
+.toc-list { flex: 1; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.toc-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--soft); color: var(--text); text-decoration: none;
+  font-size: 0.84rem; font-weight: 600; cursor: pointer; text-align: right;
+  font-family: inherit; width: 100%;
+}
+.toc-item:hover { border-color: var(--primary); background: var(--primary-soft); }
+.toc-item.is-done { opacity: 0.72; border-right: 3px solid var(--primary); }
+
+/* دکمه تیک خوانده شدن زیربخش */
+.sec-done-btn {
+  border: 1px solid var(--border); background: var(--soft); color: var(--muted);
+  padding: 3px 9px; border-radius: 999px; font-family: inherit; font-size: 0.75rem;
+  font-weight: 700; cursor: pointer; transition: 0.15s;
+}
+.sec-done-btn:hover { border-color: var(--primary); color: var(--text); }
+.sec-done-btn.done { background: var(--primary-soft); color: var(--primary-2); border-color: var(--primary); }
+
+/* خط‌کش تمرکز مطالعه (Reading Ruler) */
+.reading-ruler {
+  position: fixed; left: 0; right: 0; height: 42px; pointer-events: none; z-index: 90;
+  background: rgba(21, 128, 61, 0.09);
+  border-top: 1px solid rgba(21, 128, 61, 0.25);
+  border-bottom: 1px solid rgba(21, 128, 61, 0.25);
+  display: none; transform: translateY(-50%);
+}
+body.theme-dark .reading-ruler {
+  background: rgba(200, 193, 181, 0.055);
+  border-color: rgba(86, 194, 113, 0.22);
+}
+body.ruler-on .reading-ruler { display: block; }
+
+/* دکمه شناور بازگشت به بالا */
+.back-top-btn {
+  position: fixed; bottom: 20px; right: 20px; z-index: 240;
+  width: 40px; height: 40px; border-radius: 50%;
+  border: 1px solid var(--border); background: var(--card); color: var(--text);
+  font-size: 1rem; font-weight: 800; cursor: pointer; box-shadow: var(--shadow-lg);
+  display: none; align-items: center; justify-content: center;
+}
+.back-top-btn.show { display: inline-flex; }
+.back-top-btn:hover { border-color: var(--primary); color: var(--primary); }
+
+/* برنامه شخصی کتاب‌ها و دروس دیگر */
+.task-item.custom-plan {
+  background: var(--iran-bg); color: var(--iran-tx); border-color: var(--iran-bd);
+}
+.plan-card {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+  padding: 11px 13px; border-radius: 12px; background: var(--soft); border: 1px solid var(--border);
+  margin-bottom: 8px;
 }
 
 @media (max-width: 640px) {

@@ -16,9 +16,9 @@
     <div class="brand" id="goHomeBrand">🏛️ کتابخانه هوشمند من</div>
     <div class="main-tabs">
       <button class="tab-btn active" data-tab="today">🏠 امروز</button>
-      <button class="tab-btn" data-tab="english">🇬🇧 زبان</button>
+      <button class="tab-btn" data-tab="english">🎓 دروس و زبان</button>
       <button class="tab-btn" data-tab="books">📚 کتاب‌ها</button>
-      <button class="tab-btn" data-tab="planner">📅 نقشه ۲۱ روزه</button>
+      <button class="tab-btn" data-tab="planner">📅 برنامه مطالعه</button>
     </div>
     <div class="btn-row">
       <button class="btn btn-primary btn-sm" id="btnOpenAdd">➕ افزودن کتاب / PDF</button>
@@ -34,8 +34,21 @@
 
   <main class="container" id="appRoot"></main>
 
-  <!-- دکمه خروج از حالت تمرکز -->
+  <!-- دکمه خروج از حالت تمرکز، خط‌کش مطالعه، بازگشت به بالا و فهرست فصل -->
+  <div id="readingRuler" class="reading-ruler no-print"></div>
   <button type="button" class="exit-focus-btn no-print" id="btnExitFocus">✖ خروج از حالت تمرکز</button>
+  <button type="button" class="back-top-btn no-print" id="btnBackTop" title="بازگشت به بالای صفحه">↑</button>
+
+  <aside class="toc-drawer no-print" id="tocDrawer">
+    <div class="ai-head">
+      <div>
+        <div style="font-weight:800; font-size:0.95rem;">📑 فهرست سریع این فصل</div>
+        <div id="tocProgressLbl" style="font-size:0.76rem; color:var(--muted);">پرش سریع به بخش‌ها</div>
+      </div>
+      <button type="button" class="btn btn-sm" id="btnCloseToc">✖</button>
+    </div>
+    <div class="toc-list" id="tocList"></div>
+  </aside>
 
   <!-- نوار شناور قلم هایلایتر و مطالعه روی متن انتخاب‌شده -->
   <div class="hl-toolbar no-print" id="hlToolbar" role="toolbar" aria-label="ابزار قلم هایلایتر">
@@ -163,7 +176,7 @@
             <label class="form-lbl" for="selPdfShelf">قفسه مقصد</label>
             <select id="selPdfShelf" class="text-in">
               <option value="books">📚 کتابخانه مطالعه آزاد (غیردرسی)</option>
-              <option value="english">🇬🇧 قفسه زبان / درسی</option>
+              <option value="english">🎓 قفسه دروس و زبان</option>
             </select>
           </div>
         </div>
@@ -207,6 +220,56 @@
         <button type="button" class="btn btn-sm" id="btnCopyNotebook">📋 کپی همه نکات</button>
       </div>
       <div id="nbBody"></div>
+    </div>
+  </div>
+
+  <!-- مودال افزودن کتاب یا درس به برنامه مطالعه روزانه -->
+  <div class="modal-backdrop" id="planModal">
+    <div class="modal" style="max-width:560px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+        <h3 style="margin:0;">🎯 افزودن کتاب یا درس به برنامه روزانه</h3>
+        <button type="button" class="btn btn-sm" id="btnClosePlanModal">✖ بستن</button>
+      </div>
+      <p style="font-size:0.84rem; color:var(--muted); margin-top:0;">
+        هر کتاب غیردرسی (مثل «محمد») یا هر کتاب درسی دیگر را به برنامه ۲۱ روزه‌ات اضافه کن تا هر روز در تب «🏠 امروز» سهم همان روزت را با دکمه باز کردن مستقیم ببینی!
+      </p>
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <div>
+          <label class="form-lbl" for="selPlanBook">انتخاب از کتابخانه (یا انتخاب عنوان دلخواه)</label>
+          <select id="selPlanBook" class="text-in"></select>
+        </div>
+        <div>
+          <label class="form-lbl" for="inpPlanTitle">عنوان کتاب یا درس در برنامه</label>
+          <input type="text" id="inpPlanTitle" class="text-in" placeholder="مثلاً: کتاب محمد (رودنسون) یا تاریخ معاصر" />
+        </div>
+        <div class="pdf-form-grid">
+          <div>
+            <label class="form-lbl" for="selPlanUnit">واحد مطالعه روزانه</label>
+            <select id="selPlanUnit" class="text-in">
+              <option value="chapter">📖 فصل در روز</option>
+              <option value="page">📄 صفحه در روز</option>
+              <option value="minute">⏱️ دقیقه در روز</option>
+            </select>
+          </div>
+          <div>
+            <label class="form-lbl" for="inpPlanPerDay">مقدار در هر روز</label>
+            <input type="number" id="inpPlanPerDay" class="text-in" min="1" max="500" value="1" />
+          </div>
+        </div>
+        <div class="pdf-form-grid">
+          <div>
+            <label class="form-lbl" for="inpPlanStartDay">شروع از روز چندم برنامه</label>
+            <input type="number" id="inpPlanStartDay" class="text-in" min="1" max="21" value="1" />
+          </div>
+          <div>
+            <label class="form-lbl" for="inpPlanTotal">تعداد کل فصل/صفحه (۰ = نامحدود)</label>
+            <input type="number" id="inpPlanTotal" class="text-in" min="0" max="5000" value="0" />
+          </div>
+        </div>
+        <div class="btn-row" style="justify-content:flex-end; margin-top:6px;">
+          <button type="button" class="btn btn-primary" id="btnSaveCustomPlan">✅ افزودن به برنامه روزانه</button>
+        </div>
+      </div>
     </div>
   </div>
 

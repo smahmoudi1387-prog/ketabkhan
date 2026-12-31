@@ -13,11 +13,15 @@
   const FONT_KEY = "kp_font_v1";
   const PREFS_KEY = "kp_reader_prefs_v1";
   const LAST_KEY = "kp_last_opened_v1";
+  const PLANS_KEY = "kp_custom_plans_v1";
+  const PLAN_TICKS_KEY = "kp_custom_plan_ticks_v1";
 
   let library = [];
   let checkedMap = {};
   let omittedSet = new Set();
   let startCfg = { month: 9, day: 11 }; // پیش‌فرض: ۱۱ دی
+  let customPlans = [];
+  let customPlanTicks = {};
   let activeTab = "today";
   let engSubTab = "all";
   let engSearchQuery = "";
@@ -29,8 +33,12 @@
   const themeList = ["light", "sepia", "dark"];
   let currentTheme = "light";
   let readerFont = 16;
-  let readerPrefs = { lineHeight: 1.95, width: "normal" };
+  let readerPrefs = { lineHeight: 1.95, width: "normal", justify: false, ruler: false };
   let focusMode = false;
+  let penMode = false;
+  let penColor = "yellow";
+  let chapterFindHits = [];
+  let chapterFindIdx = -1;
 
   let speechQueue = [], isSpeaking = false;
   let examTimerId = null, examSecLeft = 0, examSubmitted = false, examAnswers = {};
@@ -150,32 +158,45 @@
     if (KP.ai && typeof KP.ai.updateContext === "function") KP.ai.updateContext();
   }
 
-  /* ===== تم، فونت، فاصله خطوط، عرض صفحه و حالت تمرکز ===== */
+  /* ===== تم، فونت، فاصله خطوط، عرض صفحه، خط‌کش مطالعه، قلم و حالت تمرکز ===== */
   function applyTheme(t) {
     currentTheme = t;
     document.body.classList.remove("theme-sepia", "theme-dark");
     if (t === "sepia") document.body.classList.add("theme-sepia");
     if (t === "dark") document.body.classList.add("theme-dark");
     safeSet(THEME_KEY, t);
-    const lbl = t === "sepia" ? "📜 کرم" : t === "dark" ? "🌙 شب" : "☀️ روشن";
+    const lbl = t === "sepia" ? "📜 کرم" : t === "dark" ? "🖤 شب OLED" : "☀️ روشن";
     const btn = document.getElementById("btnTheme");
     if (btn) btn.textContent = lbl;
   }
   function applyFont(px) {
-    readerFont = Math.max(13, Math.min(24, px));
+    readerFont = Math.max(13, Math.min(26, px));
     document.documentElement.style.setProperty("--reader-size", readerFont + "px");
     safeSet(FONT_KEY, readerFont);
   }
   function applyReaderPrefs(prefs) {
-    readerPrefs = Object.assign({ lineHeight: 1.95, width: "normal" }, prefs || {});
+    readerPrefs = Object.assign({ lineHeight: 1.95, width: "normal", justify: false, ruler: false }, prefs || {});
     document.documentElement.style.setProperty("--reader-line", String(readerPrefs.lineHeight));
     document.body.classList.remove("reader-width-narrow", "reader-width-normal", "reader-width-wide");
     document.body.classList.add("reader-width-" + readerPrefs.width);
+    document.body.classList.toggle("reader-justify", !!readerPrefs.justify);
+    document.body.classList.toggle("ruler-on", !!readerPrefs.ruler && !!currentItem);
     safeSet(PREFS_KEY, readerPrefs);
   }
   function setFocusMode(on) {
     focusMode = !!on;
     document.body.classList.toggle("focus-mode", focusMode);
+  }
+  function setPenMode(on) {
+    penMode = !!on;
+    document.body.classList.toggle("pen-mode", penMode);
+    const btn = document.getElementById("btnTogglePen");
+    if (btn) btn.classList.toggle("btn-primary", penMode);
+    if (penMode) hideHlToolbar();
+  }
+  function closeTocDrawer() {
+    const dr = document.getElementById("tocDrawer");
+    if (dr) dr.classList.remove("open");
   }
 
   /* ===== سیستم صوتی ضدباگ ===== */
@@ -400,6 +421,12 @@
       range: range.cloneRange()
     };
 
+    // اگر حالت «قلم هایلایتر فعال» روشن است، همان لحظه با یک کشیدن فوری هایلایت کن!
+    if (penMode) {
+      createHighlightFromPending(penColor, false);
+      return;
+    }
+
     const rect = range.getBoundingClientRect();
     const tb = document.getElementById("hlToolbar");
     const speakBtn = document.getElementById("btnHlSpeak");
@@ -558,12 +585,12 @@
     return lines.join("\n");
   }
 
-  /* ===== پنل تنظیمات خواندن (Aa شبیه فیدیبو و کیندل) ===== */
+  /* ===== پنل تنظیمات خواندن (Aa شبیه فیدیبو و کیندل — با تم OLED و خط‌کش مطالعه) ===== */
   function buildComfortControl() {
     const wrap = document.createElement("div");
     wrap.className = "comfort-wrap";
     wrap.innerHTML = `
-      <button type="button" class="btn btn-sm" id="btnComfortToggle" title="تنظیمات فونت، عرض صفحه و حالت تمرکز">Aa خواندن</button>
+      <button type="button" class="btn btn-sm" id="btnComfortToggle" title="تنظیمات فونت، عرض صفحه، خط‌کش و حالت تمرکز">Aa خواندن</button>
       <div class="comfort-popover" id="comfortPop">
         <div class="comfort-row">
           <span>اندازه متن</span>
@@ -590,13 +617,23 @@
           </div>
         </div>
         <div class="comfort-row">
-          <span>تم صفحه</span>
+          <span>تراز متن</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn ${!readerPrefs.justify ? "active" : ""}" data-jt="0">راست‌چین</button>
+            <button type="button" class="seg-btn ${readerPrefs.justify ? "active" : ""}" data-jt="1">هم‌تراز کتابی</button>
+          </div>
+        </div>
+        <div class="comfort-row">
+          <span>تم چشم‌نواز</span>
           <div class="seg-group">
             <button type="button" class="seg-btn ${currentTheme === "light" ? "active" : ""}" data-th="light">☀️ روشن</button>
             <button type="button" class="seg-btn ${currentTheme === "sepia" ? "active" : ""}" data-th="sepia">📜 کرم</button>
-            <button type="button" class="seg-btn ${currentTheme === "dark" ? "active" : ""}" data-th="dark">🌙 شب</button>
+            <button type="button" class="seg-btn ${currentTheme === "dark" ? "active" : ""}" data-th="dark">🖤 OLED</button>
           </div>
         </div>
+        <button type="button" class="btn btn-sm ${readerPrefs.ruler ? "btn-primary" : ""}" id="cfRuler" style="width:100%; justify-content:center;">
+          ${readerPrefs.ruler ? "📏 خاموش کردن خط‌کش مطالعه" : "📏 خط‌کش تمرکز چشم روی خط"}
+        </button>
         <button type="button" class="btn btn-sm ${focusMode ? "btn-primary" : ""}" id="cfFocus" style="width:100%; justify-content:center;">
           ${focusMode ? "✖ خروج از حالت تمرکز" : "🎯 حالت تمرکز تمام‌صفحه"}
         </button>
@@ -619,15 +656,22 @@
     };
     wrap.querySelectorAll("[data-lh]").forEach(b => {
       b.onclick = () => {
-        applyReaderPrefs({ lineHeight: parseFloat(b.dataset.lh), width: readerPrefs.width });
+        applyReaderPrefs(Object.assign({}, readerPrefs, { lineHeight: parseFloat(b.dataset.lh) }));
         wrap.querySelectorAll("[data-lh]").forEach(x => x.classList.remove("active"));
         b.classList.add("active");
       };
     });
     wrap.querySelectorAll("[data-rw]").forEach(b => {
       b.onclick = () => {
-        applyReaderPrefs({ lineHeight: readerPrefs.lineHeight, width: b.dataset.rw });
+        applyReaderPrefs(Object.assign({}, readerPrefs, { width: b.dataset.rw }));
         wrap.querySelectorAll("[data-rw]").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+      };
+    });
+    wrap.querySelectorAll("[data-jt]").forEach(b => {
+      b.onclick = () => {
+        applyReaderPrefs(Object.assign({}, readerPrefs, { justify: b.dataset.jt === "1" }));
+        wrap.querySelectorAll("[data-jt]").forEach(x => x.classList.remove("active"));
         b.classList.add("active");
       };
     });
@@ -638,6 +682,12 @@
         b.classList.add("active");
       };
     });
+    wrap.querySelector("#cfRuler").onclick = function () {
+      const next = !readerPrefs.ruler;
+      applyReaderPrefs(Object.assign({}, readerPrefs, { ruler: next }));
+      this.classList.toggle("btn-primary", next);
+      this.textContent = next ? "📏 خاموش کردن خط‌کش مطالعه" : "📏 خط‌کش تمرکز چشم روی خط";
+    };
     wrap.querySelector("#cfFocus").onclick = function () {
       setFocusMode(!focusMode);
       this.classList.toggle("btn-primary", focusMode);
@@ -645,6 +695,324 @@
       pop.classList.remove("open");
     };
     return wrap;
+  }
+
+  /* ===== نوار حالت قلم هایلایتر فعال + نوار جستجوی داخل متن فصل ===== */
+  function clearChapterFindMarks(root) {
+    if (!root) return;
+    root.querySelectorAll("mark.find-hit").forEach(m => {
+      const parent = m.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(m.textContent), m);
+        parent.normalize();
+      }
+    });
+    chapterFindHits = [];
+    chapterFindIdx = -1;
+  }
+
+  function focusFindHit(index) {
+    if (!chapterFindHits.length) return;
+    chapterFindHits.forEach(h => h.classList.remove("current"));
+    chapterFindIdx = (index + chapterFindHits.length) % chapterFindHits.length;
+    const hit = chapterFindHits[chapterFindIdx];
+    hit.classList.add("current");
+    const det = hit.closest("details");
+    if (det) det.open = true;
+    hit.scrollIntoView({ behavior: "smooth", block: "center" });
+    const cnt = document.getElementById("chapterFindCount");
+    if (cnt) cnt.textContent = `${toFa(chapterFindIdx + 1)} / ${toFa(chapterFindHits.length)}`;
+  }
+
+  function runChapterFind(root, rawQuery) {
+    clearChapterFindMarks(root);
+    const cnt = document.getElementById("chapterFindCount");
+    const q = String(rawQuery || "").trim();
+    if (q.length < 2) {
+      if (cnt) cnt.textContent = "";
+      return;
+    }
+    const qLow = q.toLowerCase();
+    const textNodes = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (!p || !p.closest(".reader-text") || p.closest(".no-print, button, input, textarea, script, style, mark.find-hit")) return NodeFilter.FILTER_REJECT;
+        return node.nodeValue.toLowerCase().includes(qLow) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      }
+    });
+    let n;
+    while ((n = walker.nextNode())) textNodes.push(n);
+
+    textNodes.forEach(node => {
+      const val = node.nodeValue;
+      const low = val.toLowerCase();
+      let pos = 0;
+      const frag = document.createDocumentFragment();
+      while (true) {
+        const idx = low.indexOf(qLow, pos);
+        if (idx === -1) break;
+        if (idx > pos) frag.appendChild(document.createTextNode(val.slice(pos, idx)));
+        const mark = document.createElement("mark");
+        mark.className = "find-hit";
+        mark.textContent = val.slice(idx, idx + q.length);
+        frag.appendChild(mark);
+        chapterFindHits.push(mark);
+        pos = idx + q.length;
+      }
+      if (pos < val.length) frag.appendChild(document.createTextNode(val.slice(pos)));
+      if (node.parentNode) node.parentNode.replaceChild(frag, node);
+    });
+
+    if (chapterFindHits.length) {
+      focusFindHit(0);
+    } else if (cnt) {
+      cnt.textContent = "یافت نشد";
+    }
+  }
+
+  function buildPenAndFindBars(root) {
+    const frag = document.createDocumentFragment();
+
+    // نوار قلم فعال
+    const penBar = document.createElement("div");
+    penBar.className = "pen-bar no-print";
+    penBar.innerHTML = `
+      <div class="btn-row">
+        <span>🖍️ حالت قلم هایلایتر روشن است — روی هر متنی بکش تا فوری هایلایت شود:</span>
+        <button type="button" class="pen-dot hl-dot-yellow ${penColor === "yellow" ? "active" : ""}" data-pc="yellow" title="زرد"></button>
+        <button type="button" class="pen-dot hl-dot-green ${penColor === "green" ? "active" : ""}" data-pc="green" title="سبز"></button>
+        <button type="button" class="pen-dot hl-dot-blue ${penColor === "blue" ? "active" : ""}" data-pc="blue" title="آبی"></button>
+        <button type="button" class="pen-dot hl-dot-pink ${penColor === "pink" ? "active" : ""}" data-pc="pink" title="صورتی"></button>
+      </div>
+      <button type="button" class="btn btn-sm" id="btnPenOff">✖ خاموش کردن قلم</button>`;
+    penBar.querySelectorAll("[data-pc]").forEach(b => {
+      b.onclick = () => {
+        penColor = b.dataset.pc;
+        penBar.querySelectorAll("[data-pc]").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+      };
+    });
+    penBar.querySelector("#btnPenOff").onclick = () => setPenMode(false);
+    frag.appendChild(penBar);
+
+    // نوار جستجو داخل فصل
+    const findBar = document.createElement("div");
+    findBar.className = "chapter-find-bar no-print";
+    findBar.id = "chapterFindBar";
+    findBar.innerHTML = `
+      <span>🔍</span>
+      <input type="search" id="inpChapterFind" placeholder="جستجو داخل متن همین فصل (حداقل ۲ حرف)..." />
+      <span id="chapterFindCount" style="font-size:0.78rem; color:var(--muted); min-width:54px; text-align:center;"></span>
+      <button type="button" class="btn btn-sm" id="btnFindPrev">▶ قبلی</button>
+      <button type="button" class="btn btn-sm" id="btnFindNext">بعدی ◀</button>
+      <button type="button" class="btn btn-sm" id="btnFindClose">✖</button>`;
+    let findTm = null;
+    findBar.querySelector("#inpChapterFind").oninput = e => {
+      clearTimeout(findTm);
+      findTm = setTimeout(() => runChapterFind(root, e.target.value), 180);
+    };
+    findBar.querySelector("#inpChapterFind").addEventListener("keydown", e => {
+      if (e.key === "Enter") { e.preventDefault(); focusFindHit(chapterFindIdx + 1); }
+    });
+    findBar.querySelector("#btnFindNext").onclick = () => focusFindHit(chapterFindIdx + 1);
+    findBar.querySelector("#btnFindPrev").onclick = () => focusFindHit(chapterFindIdx - 1);
+    findBar.querySelector("#btnFindClose").onclick = () => {
+      findBar.classList.remove("open");
+      clearChapterFindMarks(root);
+      findBar.querySelector("#inpChapterFind").value = "";
+    };
+    frag.appendChild(findBar);
+
+    return frag;
+  }
+
+  function openTocDrawer(item) {
+    const dr = document.getElementById("tocDrawer");
+    const list = document.getElementById("tocList");
+    const lbl = document.getElementById("tocProgressLbl");
+    if (!dr || !list || !item) return;
+
+    const p = getProg(item.id);
+    const secDone = p.secDone || {};
+    const entries = [];
+
+    if (item.mode === "book") {
+      if ((item.characters || []).length) entries.push({ id: "bk-chars", title: "🎭 شناسنامه شخصیت‌ها و مفاهیم", done: false });
+      if ((item.timeline || []).length) entries.push({ id: "bk-time", title: "⏳ خط زمانی فصل", done: false });
+      (item.sections || []).forEach((s, i) => {
+        entries.push({ id: "bk-sec-" + i, title: `${toFa(i + 1)}. ${s.title}`, done: !!secDone[i] });
+      });
+      if ((item.takeaways || []).length) entries.push({ id: "bk-sum", title: "🧠 جمع‌بندی در ۶۰ ثانیه", done: false });
+      if ((item.discussions || []).length) entries.push({ id: "bk-disc", title: "💬 ایستگاه گفتگو", done: false });
+    } else {
+      if ((item.vocab || []).length) entries.push({ id: "sec-vocab", title: "🟢 بانک کامل لغات", done: false });
+      if ((item.grammar || []).length) entries.push({ id: "sec-grammar", title: "🔵 درسنامه گرامر", done: false });
+      if ((item.readings || []).length) entries.push({ id: "sec-readings", title: "🟣 تحلیل ریدینگ", done: false });
+      if ((item.patterns || []).length) entries.push({ id: "sec-patterns", title: "💬 مکالمه و رایتینگ", done: false });
+      if ((item.exercises || []).length) entries.push({ id: "sec-exercises", title: "✍️ حل تمرین‌های PDF", done: false });
+      if ((item.traps || []).length) entries.push({ id: "sec-traps", title: "⚠️ تله‌های امتحانی", done: false });
+      if ((item.quiz || []).length) entries.push({ id: "sec-quiz", title: "🎯 آزمونک تعاملی", done: false });
+      entries.push({ id: "sec-unit-note", title: "📝 یادداشت شخصی فصل", done: false });
+      entries.push({ id: "sec-report", title: "📋 گزارش نقاط ضعف", done: false });
+    }
+
+    const totalSecs = (item.sections || []).length;
+    const doneSecs = (item.sections || []).filter((_, i) => secDone[i]).length;
+    if (lbl) {
+      lbl.textContent = totalSecs
+        ? `پیشرفت زیربخش‌ها: ${toFa(doneSecs)} از ${toFa(totalSecs)}`
+        : `${toFa(entries.length)} بخش قابل پرش`;
+    }
+
+    list.innerHTML = "";
+    entries.forEach(en => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toc-item" + (en.done ? " is-done" : "");
+      btn.innerHTML = `<span>${esc(en.title)}</span><span>${en.done ? "✅" : "◀"}</span>`;
+      btn.onclick = () => {
+        closeTocDrawer();
+        const target = document.getElementById(en.id);
+        if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      };
+      list.appendChild(btn);
+    });
+    dr.classList.add("open");
+  }
+
+  /* ===== برنامه مطالعه شخصی برای کتاب‌های غیردرسی و سایر کتاب‌های درسی ===== */
+  function computeCustomPlanForDay(plan, dayNum) {
+    const startDay = Math.max(1, parseInt(plan.startDay || 1, 10) || 1);
+    if (dayNum < startDay) return null;
+    const offset = dayNum - startDay;
+    const perDay = Math.max(1, parseInt(plan.perDay || 1, 10) || 1);
+    const total = Math.max(0, parseInt(plan.total || 0, 10) || 0);
+
+    if (plan.unit === "minute") {
+      return {
+        label: `مطالعه روزانه «${plan.title}» (${toFa(perDay)} دقیقه)`,
+        startNum: 1,
+        endNum: perDay,
+        tid: `cp_${plan.id}_d${dayNum}`
+      };
+    }
+
+    const startNum = offset * perDay + 1;
+    if (total > 0 && startNum > total) return null;
+    const endNum = total > 0 ? Math.min(total, startNum + perDay - 1) : (startNum + perDay - 1);
+    const unitWord = plan.unit === "page" ? "صفحه" : "فصل";
+    const rangeTxt = startNum === endNum
+      ? `${unitWord} ${toFa(startNum)}`
+      : `${unitWord} ${toFa(startNum)} تا ${toFa(endNum)}`;
+    return {
+      label: `«${plan.title}» — ${rangeTxt}`,
+      startNum,
+      endNum,
+      tid: `cp_${plan.id}_d${dayNum}`
+    };
+  }
+
+  function findItemForCustomPlan(plan, startNum) {
+    if (plan.itemId) {
+      const exact = library.find(x => x.id === plan.itemId);
+      if (exact) return { item: exact, opts: exact.mode === "pdf" && plan.unit === "page" ? { startPage: startNum } : {} };
+    }
+    const targetBook = (plan.bookTitle || plan.title || "").trim().toLowerCase();
+    if (!targetBook) return null;
+    const matches = library.filter(x => (x.book || "").trim().toLowerCase() === targetBook);
+    if (!matches.length) return null;
+    if (matches.length === 1 && matches[0].mode === "pdf") {
+      return { item: matches[0], opts: plan.unit === "page" ? { startPage: startNum } : {} };
+    }
+    // پیدا کردن فصل مطابق شماره روز (مثلاً فصل ۱ یا Chapter 1 یا اندیس startNum-1)
+    const sorted = matches.slice().sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
+    const numRe = new RegExp(`(?:فصل|درس|chapter|unit|ch|u)\\s*0*${startNum}(?:\\b|[^\\d])`, "i");
+    const byName = sorted.find(x => numRe.test(x.unit || "") || numRe.test(x.id || ""));
+    if (byName) return { item: byName, opts: {} };
+    if (sorted[startNum - 1]) return { item: sorted[startNum - 1], opts: {} };
+    return { item: sorted[0], opts: {} };
+  }
+
+  function openPlanModal(prefill) {
+    prefill = prefill || {};
+    const sel = document.getElementById("selPlanBook");
+    const inpTitle = document.getElementById("inpPlanTitle");
+    const selUnit = document.getElementById("selPlanUnit");
+    const inpPerDay = document.getElementById("inpPlanPerDay");
+    const inpStart = document.getElementById("inpPlanStartDay");
+    const inpTotal = document.getElementById("inpPlanTotal");
+    if (!sel) return;
+
+    // ساخت لیست کتاب‌ها و دروس موجود در کتابخانه
+    const options = [{ key: "__custom__", title: "", label: "✍️ عنوان دلخواه (کتاب یا درس جدید)", unit: "chapter", perDay: 1, total: 0 }];
+    const seenBooks = new Set();
+    library.forEach(item => {
+      if (item.mode === "pdf") {
+        options.push({
+          key: "pdf:" + item.id,
+          itemId: item.id,
+          bookTitle: item.book,
+          title: item.book,
+          label: `📄 PDF: ${item.book}`,
+          unit: "page",
+          perDay: 15,
+          total: 0
+        });
+      } else {
+        const bKey = (item.book || "").trim();
+        if (bKey && !seenBooks.has(bKey)) {
+          seenBooks.add(bKey);
+          const chCount = library.filter(x => x.book === bKey && x.mode === item.mode).length;
+          options.push({
+            key: "book:" + bKey,
+            bookTitle: bKey,
+            title: bKey,
+            label: `${item.mode === "book" ? "📖 کتاب" : "🎓 درس"}: ${bKey} (${toFa(chCount)} فصل)`,
+            unit: "chapter",
+            perDay: 1,
+            total: 0
+          });
+        }
+      }
+    });
+
+    sel.innerHTML = "";
+    options.forEach(o => {
+      const opt = document.createElement("option");
+      opt.value = o.key;
+      opt.textContent = o.label;
+      sel.appendChild(opt);
+    });
+
+    sel._metaList = options;
+    sel.onchange = () => {
+      const found = options.find(o => o.key === sel.value);
+      if (found && found.key !== "__custom__") {
+        inpTitle.value = found.title;
+        selUnit.value = found.unit;
+        inpPerDay.value = found.perDay;
+      }
+    };
+
+    if (prefill.itemId) {
+      sel.value = "pdf:" + prefill.itemId;
+      sel.onchange();
+    } else if (prefill.bookTitle) {
+      sel.value = "book:" + prefill.bookTitle;
+      sel.onchange();
+      if (!inpTitle.value) inpTitle.value = prefill.bookTitle;
+    } else {
+      sel.value = options.length > 1 ? options[1].key : "__custom__";
+      sel.onchange();
+      if (sel.value === "__custom__") inpTitle.value = "";
+    }
+
+    inpStart.value = currentTodayDay || 1;
+    inpTotal.value = 0;
+    document.getElementById("planModal").classList.add("open");
+    inpTitle.focus();
   }
 
   /* ===== یادداشت شخصی سریع فصل (قسمت درسی و کتاب) ===== */
@@ -850,6 +1218,9 @@
     revokeActivePdfUrl();
     if (flashcardKeyHandler) { document.removeEventListener("keydown", flashcardKeyHandler); flashcardKeyHandler = null; }
     setFocusMode(false);
+    setPenMode(false);
+    closeTocDrawer();
+    document.body.classList.remove("ruler-on");
     hideHlToolbar(); hideHlPopover();
     document.body.classList.remove("in-reader");
     currentItem = null;
@@ -960,7 +1331,12 @@
     // کارهای امروز
     const todayCard = document.createElement("section");
     todayCard.className = "card";
-    todayCard.innerHTML = `<h2 style="margin:0 0 12px; font-size:1.08rem;">🎯 لیست کارهای روز ${toFa(dObj.day)} (${dObj.phase})</h2>`;
+    todayCard.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px;">
+        <h2 style="margin:0; font-size:1.08rem;">🎯 لیست کارهای روز ${toFa(dObj.day)} (${dObj.phase})</h2>
+        <button type="button" class="btn btn-sm" id="btnAddPlanFromToday">➕ افزودن کتاب / درس به برنامه</button>
+      </div>`;
+    todayCard.querySelector("#btnAddPlanFromToday").onclick = () => openPlanModal();
 
     let activeCount = 0;
     dObj.tasks.forEach((t, idx) => {
@@ -1041,6 +1417,49 @@
       todayCard.appendChild(row);
     });
 
+    // کارهای برنامه شخصی کتاب‌ها و سایر دروس برای امروز!
+    customPlans.forEach(plan => {
+      const slice = computeCustomPlanForDay(plan, dObj.day);
+      if (!slice) return;
+      activeCount++;
+      const isChk = !!customPlanTicks[slice.tid];
+      const row = document.createElement("div");
+      row.className = `task-item custom-plan ${isChk ? "checked" : ""}`;
+
+      const left = document.createElement("label");
+      left.style.display = "flex"; left.style.alignItems = "center"; left.style.gap = "8px"; left.style.cursor = "pointer"; left.style.flex = "1";
+      const cb = document.createElement("input");
+      cb.type = "checkbox"; cb.checked = isChk;
+      cb.style.width = "18px"; cb.style.height = "18px";
+      cb.onchange = () => { customPlanTicks[slice.tid] = cb.checked; safeSet(PLAN_TICKS_KEY, customPlanTicks); renderTodayHubWrapper(); };
+
+      const txt = document.createElement("span");
+      txt.className = "task-label";
+      txt.innerHTML = `<strong>📖 برنامه شخصی:</strong> ${esc(slice.label)}`;
+      left.appendChild(cb); left.appendChild(txt);
+      row.appendChild(left);
+
+      const actWrap = document.createElement("div");
+      actWrap.className = "btn-row";
+      const match = findItemForCustomPlan(plan, slice.startNum);
+      const b = document.createElement("button");
+      b.type = "button";
+      if (match) {
+        b.className = "btn btn-primary btn-sm";
+        b.textContent = match.item.mode === "pdf" && plan.unit === "page"
+          ? `📄 باز کردن ص ${toFa(slice.startNum)}`
+          : "📖 باز کردن";
+        b.onclick = () => openItem(match.item, match.opts);
+      } else {
+        b.className = "btn btn-sm";
+        b.textContent = "➕ افزودن فایل";
+        b.onclick = () => openAddModal("pdf");
+      }
+      actWrap.appendChild(b);
+      row.appendChild(actWrap);
+      todayCard.appendChild(row);
+    });
+
     if (!activeCount) {
       todayCard.innerHTML += `<div style="color:var(--muted);">همه فصل‌های این روز جزو حذفیات استاد بوده‌اند! برو روز بعد ◀</div>`;
     }
@@ -1075,11 +1494,25 @@
     }
   }
 
-  /* ===== تب ۲: قفسه زبان انگلیسی (با جستجو، PDFهای درسی و فیلتر نشانک!) ===== */
+  /* ===== تب ۲: قفسه دروس و زبان (زبان انگلیسی + سایر کتاب‌های درسی + جزوه PDF!) ===== */
   function renderEnglishShelf(root) {
     const engItems = library
       .filter(x => x.mode !== "book" && (x.mode !== "pdf" || x.shelf === "english"))
       .sort((a, b) => (a.id || "").localeCompare(b.id || "", undefined, { numeric: true }));
+
+    // تشخیص خودکار سایر کتاب‌های درسی (غیر از Interchange و Interactions)
+    const otherSubjects = [];
+    const seenSub = new Set();
+    engItems.forEach(x => {
+      if (x.mode === "lesson" && detectEngGroup(x) === "other") {
+        const sub = (x.book || "درس دیگر").trim();
+        if (sub && !seenSub.has(sub)) {
+          seenSub.add(sub);
+          otherSubjects.push(sub);
+        }
+      }
+    });
+
     const counts = {
       all: engItems.length,
       interchange: engItems.filter(x => x.mode !== "pdf" && detectEngGroup(x) === "interchange").length,
@@ -1095,22 +1528,27 @@
     card.innerHTML = `
       <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
         <div>
-          <h2 style="margin:0; font-size:1.15rem;">🇬🇧 کتابخانه زبان انگلیسی و منابع درسی</h2>
-          <div style="font-size:0.83rem; color:var(--muted);">فصل‌های Interchange، Interactions و جزوه‌های PDF درسی یک‌جا و مرتب.</div>
+          <h2 style="margin:0; font-size:1.15rem;">🎓 کتابخانه دروس و زبان</h2>
+          <div style="font-size:0.83rem; color:var(--muted);">هر کتاب درسی (زبان یا هر درس دیگر) را با JSON یا PDF اضافه کن و در برنامه روزانه بگذار!</div>
         </div>
         <div class="btn-row">
           <button class="btn btn-sm" id="btnAddEngPdf">📄 افزودن جزوه PDF</button>
-          <button class="btn btn-primary btn-sm" id="btnAutoFlash">🃏 فلش‌کارت همه لغات سخت</button>
+          <button class="btn btn-sm" id="btnAddEngPlan">📅 افزودن به برنامه</button>
+          <button class="btn btn-primary btn-sm" id="btnAutoFlash">🃏 فلش‌کارت لغات سخت</button>
         </div>
       </div>
       <div class="search-bar">
         <span>🔍</span>
-        <input type="search" id="inpEngSearch" value="${esc(engSearchQuery)}" placeholder="جستجو در نام فصل، لغت، گرامر یا فایل PDF..." />
+        <input type="search" id="inpEngSearch" value="${esc(engSearchQuery)}" placeholder="جستجو در نام درس، فصل، لغت، گرامر یا فایل PDF..." />
       </div>
       <div class="btn-row" style="margin-bottom:14px;">
         <button class="btn btn-sm ${engSubTab === "all" ? "btn-primary" : ""}" data-es="all">همه (${toFa(counts.all)})</button>
         <button class="btn btn-sm ${engSubTab === "interchange" ? "btn-primary" : ""}" data-es="interchange">📘 Interchange 1 (${toFa(counts.interchange)})</button>
         <button class="btn btn-sm ${engSubTab === "interactions" ? "btn-primary" : ""}" data-es="interactions">📙 Interactions 1 (${toFa(counts.interactions)})</button>
+        ${otherSubjects.map(sub => {
+          const c = engItems.filter(x => x.mode === "lesson" && (x.book || "").trim() === sub).length;
+          return `<button class="btn btn-sm ${engSubTab === ("sub:" + sub) ? "btn-primary" : ""}" data-es="sub:${esc(sub)}">📗 ${esc(sub)} (${toFa(c)})</button>`;
+        }).join("")}
         <button class="btn btn-sm ${engSubTab === "exam" ? "btn-primary" : ""}" data-es="exam">📝 آزمون‌ها (${toFa(counts.exam)})</button>
         <button class="btn btn-sm ${engSubTab === "review" ? "btn-primary" : ""}" data-es="review">🔁 مرورها (${toFa(counts.review)})</button>
         ${counts.pdf ? `<button class="btn btn-sm ${engSubTab === "pdf" ? "btn-primary" : ""}" data-es="pdf">📄 جزوه PDF (${toFa(counts.pdf)})</button>` : ""}
@@ -1120,6 +1558,7 @@
     root.appendChild(card);
 
     card.querySelector("#btnAddEngPdf").onclick = () => openAddModal("pdf", "english");
+    card.querySelector("#btnAddEngPlan").onclick = () => openPlanModal();
     card.querySelector("#btnAutoFlash").onclick = () => launchLiveReviewDeck(UNITS);
     card.querySelectorAll("[data-es]").forEach(b => b.onclick = () => { engSubTab = b.dataset.es; switchTab("english"); });
 
@@ -1129,7 +1568,12 @@
       const filtered = engItems.filter(x => {
         if (engSubTab === "bookmarked" && !getProg(x.id).bookmarked) return false;
         if (engSubTab === "pdf" && x.mode !== "pdf") return false;
-        if (engSubTab !== "all" && engSubTab !== "bookmarked" && engSubTab !== "pdf" && (x.mode === "pdf" || detectEngGroup(x) !== engSubTab)) return false;
+        if (engSubTab.startsWith("sub:")) {
+          const targetSub = engSubTab.slice(4);
+          if (x.mode !== "lesson" || (x.book || "").trim() !== targetSub) return false;
+        } else if (engSubTab !== "all" && engSubTab !== "bookmarked" && engSubTab !== "pdf" && (x.mode === "pdf" || detectEngGroup(x) !== engSubTab)) {
+          return false;
+        }
         if (!q) return true;
         const hay = [
           x.book, x.unit, x.id, x.author || "",
@@ -1320,9 +1764,13 @@
             </div>
             <div class="btn-row" style="justify-content:space-between;">
               <button class="btn btn-primary btn-sm" data-open="${esc(pb.id)}|pdf">📖 مطالعه PDF</button>
-              <button class="btn btn-danger btn-sm" data-del="${esc(pb.id)}|pdf">حذف</button>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" data-plan-pdf="${esc(pb.id)}" title="افزودن به برنامه روزانه">📅</button>
+                <button class="btn btn-danger btn-sm" data-del="${esc(pb.id)}|pdf">حذف</button>
+              </div>
             </div>
           </div>`;
+        el.querySelector("[data-plan-pdf]").onclick = e => { e.stopPropagation(); openPlanModal({ itemId: pb.id }); };
         grid.appendChild(el);
       });
 
@@ -1344,8 +1792,12 @@
               <div style="font-size:0.82rem;">${toFa(chs.length)} فصل (${toFa(doneCh)} خوانده‌شده)${hlSum ? ` • 🖍️ ${toFa(hlSum)}` : ""}</div>
               <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
             </div>
-            <button class="btn btn-primary btn-sm" style="width:100%; justify-content:center;">ورود به فهرست فصل‌ها</button>
+            <div class="btn-row" style="justify-content:space-between;">
+              <button class="btn btn-primary btn-sm" style="flex:1; justify-content:center;">ورود به فصل‌ها</button>
+              <button type="button" class="btn btn-sm" data-plan-book="1" title="افزودن این کتاب به برنامه روزانه">📅 به برنامه</button>
+            </div>
           </div>`;
+        el.querySelector("[data-plan-book]").onclick = e => { e.stopPropagation(); openPlanModal({ bookTitle: title }); };
         el.onclick = () => { selectedBookTitle = title; switchTab("books"); };
         grid.appendChild(el);
       });
@@ -1417,24 +1869,71 @@
     };
     ctrl.querySelector("#btnClearOmit").onclick = () => { omittedSet.clear(); safeSet(OMIT_KEY, []); switchTab("planner"); };
 
+    // کارت مدیریت برنامه شخصی کتاب‌های غیردرسی و سایر دروس
+    const cpCard = document.createElement("section");
+    cpCard.className = "card";
+    cpCard.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px;">
+        <div>
+          <h2 style="margin:0; font-size:1.08rem;">🎯 برنامه روزانه کتاب‌ها و دروس شخصی من</h2>
+          <div style="font-size:0.82rem; color:var(--muted);">هر کتاب غیردرسی (مثل «محمد») یا درس دیگر را اضافه کن و تعیین کن روزی چند فصل یا صفحه بخوانی!</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="btnAddCustomPlan">➕ افزودن کتاب / درس به برنامه</button>
+      </div>
+      <div id="customPlanList"></div>`;
+    root.appendChild(cpCard);
+    cpCard.querySelector("#btnAddCustomPlan").onclick = () => openPlanModal();
+
+    const cpList = cpCard.querySelector("#customPlanList");
+    if (!customPlans.length) {
+      cpList.innerHTML = `<div style="font-size:0.84rem; color:var(--muted); padding:6px 0;">هنوز کتاب یا درس اضافه‌ای به برنامه روزانه اضافه نکرده‌ای. روی «➕ افزودن کتاب / درس به برنامه» بزن!</div>`;
+    } else {
+      customPlans.forEach(plan => {
+        const unitLbl = plan.unit === "page" ? "صفحه در روز" : plan.unit === "minute" ? "دقیقه در روز" : "فصل در روز";
+        const row = document.createElement("div");
+        row.className = "plan-card";
+        row.innerHTML = `
+          <div>
+            <strong>📖 ${esc(plan.title)}</strong>
+            <div style="font-size:0.8rem; color:var(--muted);">
+              سهم روزانه: <strong>${toFa(plan.perDay)} ${unitLbl}</strong>
+              • شروع از روز ${toFa(plan.startDay || 1)}
+              ${plan.total ? ` • سقف کل: ${toFa(plan.total)}` : ""}
+            </div>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" data-del-plan="${esc(plan.id)}">🗑️ حذف از برنامه</button>`;
+        row.querySelector("[data-del-plan]").onclick = () => {
+          customPlans = customPlans.filter(x => x.id !== plan.id);
+          safeSet(PLANS_KEY, customPlans);
+          switchTab("planner");
+          showToast("🗑️ از برنامه روزانه حذف شد.");
+        };
+        cpList.appendChild(row);
+      });
+    }
+
     SCHEDULE.forEach(d => {
       const active = d.tasks.map((t, idx) => {
         const rem = t.units.length ? t.units.filter(u => !omittedSet.has(u)) : [];
         if (t.units.length && !rem.length) return null;
         return Object.assign({}, t, { rem, tid: `d${d.day}_t${idx}` });
       }).filter(Boolean);
-      if (!active.length) return;
+      const customForDay = customPlans
+        .map(p => ({ plan: p, slice: computeCustomPlanForDay(p, d.day) }))
+        .filter(x => !!x.slice);
+      if (!active.length && !customForDay.length) return;
 
-      const doneC = active.filter(x => checkedMap[x.tid]).length;
+      const totalDayItems = active.length + customForDay.length;
+      const doneC = active.filter(x => checkedMap[x.tid]).length + customForDay.filter(x => customPlanTicks[x.slice.tid]).length;
       const card = document.createElement("div");
       card.className = "card";
-      card.style.opacity = doneC === active.length ? "0.75" : "1";
+      card.style.opacity = doneC === totalDayItems ? "0.75" : "1";
       card.innerHTML = `
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
           <strong>📅 روز ${toFa(d.day)} — ${calcJalali(startCfg.month, startCfg.day, d.day - 1)}</strong>
           <div class="btn-row">
             <span class="badge ${d.finalWeek ? "b-amber" : "b-blue"}">${d.phase}</span>
-            <span style="font-size:0.8rem; color:var(--muted);">${toFa(doneC)}/${toFa(active.length)}</span>
+            <span style="font-size:0.8rem; color:var(--muted);">${toFa(doneC)}/${toFa(totalDayItems)}</span>
             <button class="btn btn-sm" data-jump-day="${d.day}">باز کردن در «امروز»</button>
           </div>
         </div>`;
@@ -1452,6 +1951,20 @@
         row.appendChild(cb); row.appendChild(sp);
         card.appendChild(row);
       });
+      customForDay.forEach(({ slice }) => {
+        const isC = !!customPlanTicks[slice.tid];
+        const row = document.createElement("label");
+        row.className = `task-item custom-plan ${isC ? "checked" : ""}`;
+        row.style.cursor = "pointer";
+        const cb = document.createElement("input");
+        cb.type = "checkbox"; cb.checked = isC;
+        cb.onchange = () => { customPlanTicks[slice.tid] = cb.checked; safeSet(PLAN_TICKS_KEY, customPlanTicks); switchTab("planner"); };
+        const sp = document.createElement("span");
+        sp.className = "task-label"; sp.style.flex = "1";
+        sp.innerHTML = `<strong>📖 برنامه شخصی:</strong> ${esc(slice.label)}`;
+        row.appendChild(cb); row.appendChild(sp);
+        card.appendChild(row);
+      });
       card.querySelector("[data-jump-day]").onclick = () => { currentTodayDay = d.day; switchTab("today"); };
       root.appendChild(card);
     });
@@ -1463,8 +1976,11 @@
     stopSpeech(); clearInterval(examTimerId);
     revokeActivePdfUrl();
     if (flashcardKeyHandler) { document.removeEventListener("keydown", flashcardKeyHandler); flashcardKeyHandler = null; }
+    setPenMode(false);
+    closeTocDrawer();
     hideHlToolbar(); hideHlPopover();
     document.body.classList.add("in-reader");
+    document.body.classList.toggle("ruler-on", !!readerPrefs.ruler);
     currentItem = item;
     examSubmitted = false; examAnswers = {};
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
@@ -1478,7 +1994,7 @@
     root.innerHTML = "";
 
     if (item.mode === "pdf") {
-      renderPdfReader(root, item);
+      renderPdfReader(root, item, opts);
     } else if (item.mode === "book") {
       renderBookReader(root, item);
       applySavedHighlights(root, item);
@@ -1505,10 +2021,11 @@
   }
 
   /* ===== نمایشگر حرفه‌ای فایل PDF با نشانک صفحه‌ای، ثبت نکته/هایلایت و یادداشت ===== */
-  function renderPdfReader(root, item) {
+  function renderPdfReader(root, item, opts) {
+    opts = opts || {};
     const prog = getProg(item.id);
     if (!Array.isArray(prog.pageBookmarks)) prog.pageBookmarks = [];
-    let currentPage = Math.max(1, parseInt(prog.lastPage || 1, 10) || 1);
+    let currentPage = Math.max(1, parseInt(opts.startPage || prog.lastPage || 1, 10) || 1);
 
     const backTab = item.shelf === "english" ? "english" : "books";
     const backLbl = item.shelf === "english" ? "▶ قفسه زبان" : "▶ قفسه کتاب";
@@ -1791,6 +2308,9 @@
         </div>
       </div>
       <div class="btn-row" id="bkToolsRight">
+        <button type="button" class="btn btn-sm" id="btnOpenToc" title="فهرست سریع زیربخش‌های فصل">📑 فهرست</button>
+        <button type="button" class="btn btn-sm" id="btnTogglePen" title="قلم هایلایتر فعال (کشیدن روی متن = هایلایت فوری)">🖍️ قلم</button>
+        <button type="button" class="btn btn-sm" id="btnToggleFind" title="جستجو در متن همین فصل">🔍</button>
         <button type="button" class="btn btn-sm ${prog.bookmarked ? "btn-active" : ""}" id="btnBookmarkCh" title="نشانک‌گذاری فصل">${prog.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک"}</button>
         <button type="button" class="btn btn-sm" id="btnChapterHighlights" title="هایلایت‌ها و یادداشت‌های این فصل">🖍️ نکات</button>
         <button type="button" class="btn btn-sm" id="btnToggleAcc">📂 جزئیات</button>
@@ -1798,9 +2318,23 @@
         <button type="button" class="btn btn-sm" id="btnDlStandalone">⬇️ HTML</button>
       </div>`;
     root.appendChild(bar);
+    root.appendChild(buildPenAndFindBars(root));
 
     const rightTools = bar.querySelector("#bkToolsRight");
     rightTools.insertBefore(buildComfortControl(), rightTools.firstChild);
+
+    bar.querySelector("#btnOpenToc").onclick = () => openTocDrawer(item);
+    bar.querySelector("#btnTogglePen").onclick = () => {
+      setPenMode(!penMode);
+      showToast(penMode ? "🖍️ قلم هایلایتر روشن شد! روی هر متنی بکش تا فوری هایلایت شود." : "قلم هایلایتر خاموش شد.");
+    };
+    bar.querySelector("#btnToggleFind").onclick = () => {
+      const fb = document.getElementById("chapterFindBar");
+      if (!fb) return;
+      const open = fb.classList.toggle("open");
+      if (open) fb.querySelector("#inpChapterFind").focus();
+      else clearChapterFindMarks(root);
+    };
 
     bar.querySelector("#btnBackBooks").onclick = () => { selectedBookTitle = item.book; switchTab("books"); };
     bar.querySelector("#btnBookmarkCh").onclick = function () {
@@ -1821,6 +2355,11 @@
     bar.querySelector("#btnDlStandalone").onclick = exportStandaloneHtml;
 
     // هدر فصل کتاب
+    const totalSecs = (item.sections || []).length;
+    const secDoneMap = prog.secDone || {};
+    const doneSecsCount = (item.sections || []).filter((_, i) => secDoneMap[i]).length;
+    const secPct = totalSecs ? Math.round((doneSecsCount / totalSecs) * 100) : 0;
+
     const head = document.createElement("section");
     head.className = "today-hero";
     head.innerHTML = `
@@ -1831,17 +2370,37 @@
           <span class="badge b-green">⏱️ ~${toFa(mins)} دقیقه مطالعه</span>
           <h1 style="margin:6px 0 4px; font-size:1.3rem;">${esc(item.unit)}</h1>
           ${item.author ? `<div style="font-size:0.84rem; color:var(--muted);">${esc(item.author)}</div>` : ""}
-          <div style="font-size:0.79rem; color:var(--muted); margin-top:4px;">💡 برای هایلایت یا یادداشت، هر بخشی از متن را انتخاب کن!</div>
+          <div style="font-size:0.79rem; color:var(--muted); margin-top:4px;">💡 ابزارهای بالا: «🖍️ قلم» برای هایلایت یک‌ضرب، «🔍» جستجو در فصل، «📑 فهرست» و «Aa خواندن» (تم OLED و خط‌کش مطالعه).</div>
         </div>
-        <label class="btn btn-sm no-print" style="margin:0;">
-          <input type="checkbox" id="cbBookDone" ${prog.readDone ? "checked" : ""} /> مطالعه تمام شد ✅
-        </label>
-      </div>`;
+        <div class="btn-row no-print">
+          <button type="button" class="btn btn-sm" id="btnPlanThisBook">📅 به برنامه روزانه</button>
+          <label class="btn btn-sm" style="margin:0;">
+            <input type="checkbox" id="cbBookDone" ${prog.readDone ? "checked" : ""} /> مطالعه تمام شد ✅
+          </label>
+        </div>
+      </div>
+      ${totalSecs ? `
+        <div class="progress-track" style="margin-top:10px;"><div class="progress-fill" id="bkSecBar" style="width:${secPct}%"></div></div>
+        <div id="bkSecLbl" style="font-size:0.78rem; color:var(--muted); margin-top:4px;">پیشرفت زیربخش‌های فصل: <strong>${toFa(doneSecsCount)} از ${toFa(totalSecs)}</strong> (${toFa(secPct)}%)</div>
+      ` : ""}`;
     root.appendChild(head);
+    head.querySelector("#btnPlanThisBook").onclick = () => openPlanModal({ bookTitle: item.book });
     head.querySelector("#cbBookDone").onchange = function () {
       const p = getProg(item.id); p.readDone = this.checked; saveProg(item.id, p);
       showToast(this.checked ? "✅ این فصل به عنوان مطالعه‌شده ثبت شد!" : "وضعیت مطالعه برداشته شد.");
     };
+
+    function updateBookSecProgress() {
+      if (!totalSecs) return;
+      const p = getProg(item.id);
+      const dm = p.secDone || {};
+      const dc = (item.sections || []).filter((_, i) => dm[i]).length;
+      const pc = Math.round((dc / totalSecs) * 100);
+      const barEl = head.querySelector("#bkSecBar");
+      const lblEl = head.querySelector("#bkSecLbl");
+      if (barEl) barEl.style.width = pc + "%";
+      if (lblEl) lblEl.innerHTML = `پیشرفت زیربخش‌های فصل: <strong>${toFa(dc)} از ${toFa(totalSecs)}</strong> (${toFa(pc)}%)`;
+    }
 
     if (item.warning) {
       const w = document.createElement("div"); w.className = "box-red";
@@ -1875,16 +2434,20 @@
       root.appendChild(sec);
     }
 
-    // ۳. زیربخش‌های اصلی
+    // ۳. زیربخش‌های اصلی (با دکمه تیک مطالعه هر زیربخش)
     const secsWrap = document.createElement("div"); secsWrap.id = "bk-secs";
     (item.sections || []).forEach((s, idx) => {
+      const isSecDone = !!(prog.secDone && prog.secDone[idx]);
       const card = document.createElement("section");
       card.className = "card reader-text";
       card.id = "bk-sec-" + idx;
       let h = `
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
           <h2 style="margin:0; font-size:1.12rem; color:var(--primary);">${toFa(idx + 1)}. ${formatRich(s.title)}</h2>
-          ${s.pages ? `<span class="badge b-blue">ص ${esc(s.pages)}</span>` : ""}
+          <div class="btn-row">
+            ${s.pages ? `<span class="badge b-blue">ص ${esc(s.pages)}</span>` : ""}
+            <button type="button" class="sec-done-btn no-print ${isSecDone ? "done" : ""}" data-sec-idx="${idx}">${isSecDone ? "✅ خوانده شد" : "○ خواندم"}</button>
+          </div>
         </div>`;
       if (s.summary) h += `<p style="margin:6px 0 10px;">${formatRich(s.summary)}</p>`;
       if (s.fullText) {
@@ -1901,6 +2464,18 @@
         h += `<div class="box-iran"><strong>${formatRich(s.specialBox.badge || "🇮🇷 زاویه تاریخ ایران (تحلیل عمیق)")}</strong><div style="margin-top:4px;">${formatRich(s.specialBox.text)}</div></div>`;
       }
       card.innerHTML = h;
+      const doneBtn = card.querySelector("[data-sec-idx]");
+      if (doneBtn) {
+        doneBtn.onclick = function () {
+          const p = getProg(item.id);
+          if (!p.secDone) p.secDone = {};
+          p.secDone[idx] = !p.secDone[idx];
+          saveProg(item.id, p);
+          this.classList.toggle("done", p.secDone[idx]);
+          this.textContent = p.secDone[idx] ? "✅ خوانده شد" : "○ خواندم";
+          updateBookSecProgress();
+        };
+      }
       secsWrap.appendChild(card);
     });
     root.appendChild(secsWrap);
@@ -1993,14 +2568,31 @@
         <div class="sec-nav">${navItems.map(x => `<a href="${x[0]}">${x[1]}</a>`).join("")}</div>
       </div>
       <div class="btn-row" id="engToolsRight">
+        <button type="button" class="btn btn-sm" id="btnOpenToc" title="فهرست سریع بخش‌های درس">📑 فهرست</button>
+        <button type="button" class="btn btn-sm" id="btnTogglePen" title="قلم هایلایتر فعال (کشیدن روی متن = هایلایت فوری)">🖍️ قلم</button>
+        <button type="button" class="btn btn-sm" id="btnToggleFind" title="جستجو در متن همین درس">🔍</button>
         <button type="button" class="btn btn-sm ${prog.bookmarked ? "btn-active" : ""}" id="btnBookmarkCh" title="نشانک‌گذاری درس">${prog.bookmarked ? "🔖 نشانک‌شده" : "🔖 نشانک"}</button>
         <button type="button" class="btn btn-sm" id="btnChapterHighlights" title="هایلایت‌ها و یادداشت‌های این فصل">🖍️ نکات</button>
         <button type="button" class="btn btn-sm" id="btnDlEng">⬇️ HTML</button>
       </div>`;
     root.appendChild(bar);
+    root.appendChild(buildPenAndFindBars(root));
 
     const rightTools = bar.querySelector("#engToolsRight");
     rightTools.insertBefore(buildComfortControl(), rightTools.firstChild);
+
+    bar.querySelector("#btnOpenToc").onclick = () => openTocDrawer(item);
+    bar.querySelector("#btnTogglePen").onclick = () => {
+      setPenMode(!penMode);
+      showToast(penMode ? "🖍️ قلم هایلایتر روشن شد! روی هر متنی بکش تا فوری هایلایت شود." : "قلم هایلایتر خاموش شد.");
+    };
+    bar.querySelector("#btnToggleFind").onclick = () => {
+      const fb = document.getElementById("chapterFindBar");
+      if (!fb) return;
+      const open = fb.classList.toggle("open");
+      if (open) fb.querySelector("#inpChapterFind").focus();
+      else clearChapterFindMarks(root);
+    };
 
     bar.querySelector("#btnBackEng").onclick = () => switchTab("english");
     bar.querySelector("#btnBookmarkCh").onclick = function () {
@@ -2630,11 +3222,13 @@
     checkedMap = safeGet(CHK_KEY, {});
     omittedSet = new Set(safeGet(OMIT_KEY, []));
     startCfg = safeGet(START_KEY, { month: 9, day: 11 });
+    customPlans = safeGet(PLANS_KEY, []);
+    customPlanTicks = safeGet(PLAN_TICKS_KEY, {});
     currentTodayDay = computeFirstPendingDay();
 
     applyTheme(safeGet(THEME_KEY, "light"));
     applyFont(safeGet(FONT_KEY, 16));
-    applyReaderPrefs(safeGet(PREFS_KEY, { lineHeight: 1.95, width: "normal" }));
+    applyReaderPrefs(safeGet(PREFS_KEY, { lineHeight: 1.95, width: "normal", justify: false, ruler: false }));
 
     if (KP.ai && typeof KP.ai.init === "function") {
       KP.ai.init({
@@ -2654,8 +3248,11 @@
       window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
     }
 
-    // نوار پیشرفت اسکرول + ذخیره خودکار محل مطالعه
+    // نوار پیشرفت اسکرول + دکمه بازگشت به بالا + ذخیره خودکار محل مطالعه
     window.addEventListener("scroll", () => {
+      const topBtn = document.getElementById("btnBackTop");
+      if (topBtn) topBtn.classList.toggle("show", window.scrollY > 320);
+
       const bar = document.getElementById("readProgress");
       if (!bar) return;
       if (!currentItem) { bar.style.width = "0%"; return; }
@@ -2673,6 +3270,54 @@
       }
     });
 
+    // حرکت خط‌کش تمرکز مطالعه همراه با نشانگر ماوس
+    const rulerEl = document.getElementById("readingRuler");
+    if (rulerEl) {
+      document.addEventListener("mousemove", e => {
+        if (readerPrefs.ruler && currentItem) {
+          rulerEl.style.top = e.clientY + "px";
+        }
+      });
+    }
+
+    // دکمه بازگشت به بالا و بستن کشوی فهرست فصل
+    const backTopBtn = document.getElementById("btnBackTop");
+    if (backTopBtn) backTopBtn.onclick = () => window.scrollTo({ top: 0, behavior: "smooth" });
+    const btnCloseToc = document.getElementById("btnCloseToc");
+    if (btnCloseToc) btnCloseToc.onclick = closeTocDrawer;
+
+    // مودال افزودن کتاب / درس به برنامه مطالعه روزانه
+    const btnClosePlan = document.getElementById("btnClosePlanModal");
+    if (btnClosePlan) btnClosePlan.onclick = () => document.getElementById("planModal").classList.remove("open");
+    const btnSavePlan = document.getElementById("btnSaveCustomPlan");
+    if (btnSavePlan) {
+      btnSavePlan.onclick = () => {
+        const sel = document.getElementById("selPlanBook");
+        const meta = (sel && sel._metaList || []).find(o => o.key === sel.value) || {};
+        const title = (document.getElementById("inpPlanTitle").value || "").trim();
+        if (!title) { showToast("عنوان کتاب یا درس را وارد کن!"); return; }
+        const unit = document.getElementById("selPlanUnit").value || "chapter";
+        const perDay = Math.max(1, parseInt(document.getElementById("inpPlanPerDay").value, 10) || 1);
+        const startDay = Math.max(1, Math.min(21, parseInt(document.getElementById("inpPlanStartDay").value, 10) || 1));
+        const total = Math.max(0, parseInt(document.getElementById("inpPlanTotal").value, 10) || 0);
+
+        customPlans.push({
+          id: "plan_" + Date.now(),
+          title,
+          bookTitle: meta.bookTitle || title,
+          itemId: meta.itemId || "",
+          unit,
+          perDay,
+          startDay,
+          total
+        });
+        safeSet(PLANS_KEY, customPlans);
+        document.getElementById("planModal").classList.remove("open");
+        showToast(`✅ «${title}» به برنامه روزانه اضافه شد!`);
+        if (activeTab === "today" || activeTab === "planner") switchTab(activeTab);
+      };
+    }
+
     // باز کردن خودکار آکاردئون‌ها هنگام چاپ
     let prevAccState = [];
     window.addEventListener("beforeprint", () => {
@@ -2682,11 +3327,13 @@
       prevAccState.forEach(x => { x.d.open = x.o; });
     });
 
-    // کلید Escape برای بستن مودال‌ها، پاپ‌اورها و حالت تمرکز
+    // کلید Escape برای بستن مودال‌ها، پاپ‌اورها، فهرست، قلم و حالت تمرکز
     document.addEventListener("keydown", e => {
       if (e.key === "Escape") {
         hideHlToolbar();
         hideHlPopover();
+        closeTocDrawer();
+        if (penMode) setPenMode(false);
         document.querySelectorAll(".comfort-popover.open").forEach(p => p.classList.remove("open"));
         document.querySelectorAll(".modal-backdrop.open").forEach(m => m.classList.remove("open"));
         if (focusMode) setFocusMode(false);
@@ -2864,6 +3511,7 @@
         version: "Ketabkhan_Pro_v1",
         library, progress: progAll,
         checked: checkedMap, omitted: Array.from(omittedSet), start: startCfg,
+        customPlans, customPlanTicks,
         aiChats: safeGet("kp_ai_chats_v1", {}),
         date: new Date().toISOString()
       };
@@ -2885,6 +3533,8 @@
           if (p.checked) { checkedMap = p.checked; safeSet(CHK_KEY, checkedMap); }
           if (Array.isArray(p.omitted)) { omittedSet = new Set(p.omitted); safeSet(OMIT_KEY, Array.from(omittedSet)); }
           if (p.start) { startCfg = p.start; safeSet(START_KEY, startCfg); }
+          if (Array.isArray(p.customPlans)) { customPlans = p.customPlans; safeSet(PLANS_KEY, customPlans); }
+          if (p.customPlanTicks && typeof p.customPlanTicks === "object") { customPlanTicks = p.customPlanTicks; safeSet(PLAN_TICKS_KEY, customPlanTicks); }
           if (p.aiChats && typeof p.aiChats === "object") {
             safeSet("kp_ai_chats_v1", p.aiChats);
             if (KP.ai && typeof KP.ai.reloadChats === "function") KP.ai.reloadChats();
